@@ -279,7 +279,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err != nil {
 			return err
 		}
-		if !generation.Owned || generation.Superseded || observed.Order > 0 && generation.Committed >= observed.Order {
+		if !generation.Owned || generation.Superseded || route.obsoleteDecision(generation) || observed.Order > 0 && generation.Committed >= observed.Order {
 			return ErrIncomingMatchConflict
 		}
 		if fallbackWindowClosed(owner.operation) {
@@ -585,6 +585,12 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		next := currentArtistTransition{state: "succeeded"}
 		if errors.As(cause, &missing) {
 			observation.observeMissing(missing)
+		}
+		if err := owner.attachFallbackDecision(route, delivery, order); err != nil {
+			return err
+		}
+		if owner.decision != nil {
+			order = owner.decision.Order
 		}
 		owns := authority.Mode == "automatic" && generation.Owned && !generation.Superseded && (order < 1 || order > generation.Committed)
 		if generation.PendingUnbound && fallbackWindowClosed(owner.operation) {

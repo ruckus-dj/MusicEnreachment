@@ -19,11 +19,16 @@ const (
 	MatchingAcquisitionCurrentFallbackWait        = "fallback_current_wait"
 )
 
+// FallbackScoreKey projects the locked, complete universe without scoring.
+type FallbackScoreKey func(context.Context, CurrentFallbackCalculationInput) (string, error)
+
 type CurrentFallbackCalculationDelivery struct {
+	RecheckKey FallbackScoreKey `json:"-"`
 	Attempt    int
 	JobID      int64
 	Revision   int64
 	Claim      MatchingDeliveryClaim
+	Scored     *ArtistScoreDecision `json:"-"`
 	RetryFresh bool
 	Deadline   time.Time
 }
@@ -133,6 +138,7 @@ func observeCurrentFallbackDeliveryOwner(
 		return nil, nil
 	}
 	owner.cursor = currentMatchingCursor{phase: route.Phase, revision: route.Revision}
+	owner.decision = route.decision
 	owner.retryWake = false
 	return owner, nil
 }
@@ -171,7 +177,7 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if err != nil {
 			return err
 		}
-		if !generation.Owned || generation.Superseded {
+		if !generation.Owned || generation.Superseded || route.obsoleteDecision(generation) {
 			return ErrIncomingMatchConflict
 		}
 		if inputErr != nil {
@@ -183,7 +189,7 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if fallbackWindowClosed(owner.operation) {
 			return CurrentFallbackProviderFailure{RetryWindowExpired: true}
 		}
-		next, err := currentFallbackScoringTransition(runID, route)
+		next, err := currentFallbackScoringTransition(ctx, runID, route, live, delivery.RecheckKey)
 		if err != nil {
 			return err
 		}
@@ -214,7 +220,9 @@ func currentFallbackInputsEqual(a, b CurrentFallbackCalculationInput) bool {
 	return true
 }
 
-func currentFallbackScoringTransition(runID uuid.UUID, route currentFallbackCalculationRoute) (currentArtistTransition, error) {
+func currentFallbackScoringTransition(ctx context.Context, runID uuid.UUID, route currentFallbackCalculationRoute,
+	live CurrentFallbackCalculationInput, recheck FallbackScoreKey,
+) (currentArtistTransition, error) {
 	var selection currentFallbackSelection
 	if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
 		return currentArtistTransition{}, fmt.Errorf("dispatch current fallback calculation: decode selection: %w", err)
@@ -225,6 +233,21 @@ func currentFallbackScoringTransition(runID uuid.UUID, route currentFallbackCalc
 		advanceCursor: func(ctx context.Context, tx bun.Tx) error {
 			return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackCalculation, selection, nil)
 		},
+	}
+	// A detached calculation can observe a temporary different threshold.
+	// Retire its old key only at redispatch against the locked universe.
+	if route.decision != nil {
+		if recheck == nil {
+			return currentArtistTransition{}, errors.New("missing fallback redispatch projection")
+		}
+		key, err := recheck(ctx, live)
+		if err != nil {
+			return currentArtistTransition{}, err
+		}
+		if !validSHA256(key) {
+			return currentArtistTransition{}, ErrCurrentFallbackCalculationInputsChanged
+		}
+		next.discard = key != route.decision.Key
 	}
 	return next, nil
 }

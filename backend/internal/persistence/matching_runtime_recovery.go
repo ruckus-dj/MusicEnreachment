@@ -126,6 +126,16 @@ func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(
 			return err
 		}
 		owner.cursor = currentMatchingCursor{phase: route.Phase, revision: route.Revision}
+		if route.decision != nil {
+			generation, err := lockCurrentFallbackGeneration(ctx, tx, candidate.RunID, route.GroupID)
+			if err != nil {
+				return err
+			}
+			owner.decision = route.decision
+			if !generation.Owned || generation.Superseded || route.obsoleteDecision(generation) {
+				return owner.transition(ctx, tx, client, currentArtistTransition{state: "succeeded"}, time.Now().UTC())
+			}
+		}
 		now := time.Now().UTC()
 		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation || !owner.jobMissing {
 			return owner.transition(ctx, tx, client, currentArtistTransition{
@@ -523,7 +533,7 @@ func matchingObsoleteQuiescenceCandidateRunIDs(ctx context.Context, db bun.IDB, 
 		args = append(args, bun.List(groupIDs))
 	}
 	query += `acquisition.intent_version IN (2,3)
-		  AND acquisition.current_phase<>'artist_current_calculation'
+		  AND acquisition.current_phase<>'artist_current_calculation' AND run.pending_artist_decision IS NULL
 		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
 		  AND run.state IN ('queued','running','waiting_provider') AND run.quiesced_at IS NULL
 		  AND target.reconciliation_generation IS NOT NULL
@@ -611,7 +621,7 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 				JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
 				JOIN matching_run_target target ON target.run_id=run.id AND target.group_id=?
 				JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-				WHERE run.id=?`, target.GroupID, runID).Scan(ctx, &proof); err != nil {
+				WHERE run.id=? AND run.pending_artist_decision IS NULL`, target.GroupID, runID).Scan(ctx, &proof); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}

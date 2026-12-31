@@ -106,7 +106,7 @@ func (repository *SetupManagerRepository) FinishCurrentFallbackWake(ctx context.
 				return errors.New("current fallback acquisition window is still open")
 			}
 			owner.retryWake = true
-			next, err := expiredFallbackTransition(ctx, tx, owner, route, rank, &observation)
+			next, err := expiredFallbackTransition(ctx, tx, owner, route, rank, delivery.RecheckKey, &observation)
 			if err != nil {
 				return err
 			}
@@ -129,7 +129,7 @@ func (repository *SetupManagerRepository) FinishCurrentFallbackWake(ctx context.
 }
 
 func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArtistRoute, route currentFallbackCalculationRoute,
-	rank CurrentFallbackRanker, observation *fallbackObservation,
+	rank CurrentFallbackRanker, recheck FallbackScoreKey, observation *fallbackObservation,
 ) (currentArtistTransition, error) {
 	runID := owner.operation.ID
 	// If a timer expires during the read, schedule the already-due wake.
@@ -148,7 +148,7 @@ func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArt
 	if err != nil {
 		return currentArtistTransition{}, err
 	}
-	if !generation.Owned || generation.Superseded || generation.PendingUnbound {
+	if !generation.Owned || generation.Superseded || generation.PendingUnbound || route.obsoleteDecision(generation) {
 		return currentArtistTransition{state: "succeeded"}, nil
 	}
 	if inputErr == nil && live.Exhausted {
@@ -161,7 +161,7 @@ func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArt
 			}
 			return currentArtistTransition{}, err
 		}
-		return currentFallbackScoringTransition(runID, route)
+		return currentFallbackScoringTransition(ctx, runID, route, live, recheck)
 	}
 	if errors.As(inputErr, &missing) {
 		deadline, err := pendingFallbackDeadline(ctx, tx, owner.operation, route, live.Target.Projection.Source, missing)

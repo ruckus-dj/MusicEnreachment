@@ -304,6 +304,7 @@ func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid
 }
 
 type matchingClaimRun struct {
+	FallbackPending        bool       `bun:"fallback_pending"`
 	ProviderWakeGeneration int64      `bun:"provider_wake_generation"`
 	State                  string     `bun:"state"`
 	ExecutionEpoch         int64      `bun:"execution_epoch"`
@@ -581,7 +582,9 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		}
 		var run matchingClaimRun
 		if err := tx.NewRaw(`SELECT state, execution_epoch, active_river_job_id, active_river_attempt,
-			active_execution_epoch, current_river_job_id, quiesced_at FROM matching_run WHERE id=? FOR UPDATE`, operationID).Scan(ctx, &run); err != nil {
+			active_execution_epoch, current_river_job_id, quiesced_at,
+			COALESCE(pending_artist_decision->>'fallback'='true',false) AS fallback_pending
+			FROM matching_run WHERE id=? FOR UPDATE`, operationID).Scan(ctx, &run); err != nil {
 			return fmt.Errorf("fail matching delivery: lock run: %w", err)
 		}
 		if !currentArtistClaimMatches(run, riverJobID, claim) || run.QuiescedAt != nil ||
@@ -597,10 +600,15 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		if err != nil {
 			return fmt.Errorf("fail matching delivery: lock registration: %w", err)
 		}
-		if canonicalStale || recordingRetry {
-			if recordingRetry && operation.Stage != MatchingRecordingRetryStage {
-				return nil
+		if recordingRetry && operation.Stage != MatchingRecordingRetryStage {
+			return nil
+		}
+		if run.FallbackPending {
+			if err := retireFallbackDecision(ctx, tx, operationID); err != nil {
+				return err
 			}
+		}
+		if canonicalStale || recordingRetry {
 			if recordingRetry && !staleTargets {
 				// Explicit Retry must supersede the failed manifest even when a
 				// reconciliation happened to be pending beforehand.

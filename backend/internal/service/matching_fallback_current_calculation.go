@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -28,15 +29,43 @@ type CurrentFallbackLayout struct {
 	ScoreKey   string
 	StageIndex int
 	Layout     MatchingLayoutStage
+	reserved   bool
 }
 
 // CalculateCurrentFallbackLayout scores each distinct release once, after
 // exhausting the accepted query plan. A stage is provenance, not a rank.
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
-	return calculateCurrentFallbackLayout(ctx, input, nil)
+	return calculateCurrentFallbackLayout(ctx, input, nil, nil)
 }
 
-func calculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput, reserve func(string) error) (CurrentFallbackLayout, error) {
+// A confirmed empty universe has its own key. Missing stages or hydration
+// cannot prove that the inputs of a pending calculation have changed.
+func currentFallbackScoreInputs(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (catalog.Candidates, string, error) {
+	var candidates catalog.Candidates
+	if err := ctx.Err(); err != nil || !input.Exhausted {
+		return candidates, "", err
+	}
+	if len(input.Stages) > 0 {
+		provider := mbcatalog.Catalog{Stages: input.Stages}
+		var err error
+		candidates, err = provider.Candidates(ctx, persistence.MatchingMembersFromCaptures(input.Target.ScoringCaptures), domain.CacheOnly)
+		if err != nil {
+			return candidates, "", err
+		}
+	}
+	key, err := automaticScoreKey(input.Target.ScoringCaptures, candidates, input.Target.PairThreshold)
+	return candidates, key, err
+}
+
+func currentFallbackScoreKey(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (string, error) {
+	_, key, err := currentFallbackScoreInputs(ctx, input)
+	if errors.Is(err, mbcatalog.ErrCacheMiss) {
+		return "", nil
+	}
+	return key, err
+}
+
+func calculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput, reserve func(string) error, pending *persistence.ArtistScoreDecision) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
 		Layout: MatchingLayoutStage{PairThreshold: input.Target.PairThreshold,
@@ -45,13 +74,15 @@ func calculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if !input.Exhausted || len(input.Stages) == 0 {
+	if pending == nil && (!input.Exhausted || len(input.Stages) == 0) {
 		return result, nil
 	}
 
-	provider := mbcatalog.Catalog{Stages: input.Stages}
-	candidates, err := provider.Candidates(ctx, persistence.MatchingMembersFromCaptures(input.Target.ScoringCaptures), domain.CacheOnly)
+	candidates, key, err := currentFallbackScoreInputs(ctx, input)
 	if errors.Is(err, mbcatalog.ErrCacheMiss) {
+		if pending != nil {
+			return result, persistence.ErrCurrentFallbackCalculationInputsChanged
+		}
 		result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
 		result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
 		return result, nil
@@ -59,26 +90,57 @@ func calculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	if err != nil {
 		return result, err
 	}
-	firstStage := candidates.FirstStage
-	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
-	result.ScoreKey, err = automaticScoreKey(captures, candidates, threshold)
-	if err != nil {
+	result.ScoreKey = key
+	if pending != nil {
+		err := result.restore(candidates, *pending)
 		return result, err
 	}
 	if reserve != nil && result.ScoreKey != "" && len(candidates.Layouts) > 0 {
 		if err := reserve(result.ScoreKey); err != nil {
 			return result, err
 		}
+		result.reserved = true
 	}
-	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, threshold)
+	layout, err := CalculateMatchingLayoutStage(ctx, input.Target.ScoringCaptures, candidates, nil, input.Target.PairThreshold)
 	if err != nil {
 		return result, err
 	}
 	if layout.Decision.Status == MatchingLayoutSelectionSelected {
-		result.StageIndex = firstStage[layout.Decision.ReleaseID]
+		result.StageIndex = candidates.FirstStage[layout.Decision.ReleaseID]
 	}
 	result.Layout = layout
 	return result, nil
+}
+
+func (result *CurrentFallbackLayout) restore(candidates catalog.Candidates, saved persistence.ArtistScoreDecision) error {
+	if result.ScoreKey == "" {
+		return persistence.ErrCurrentFallbackCalculationInputsChanged
+	}
+	if result.ScoreKey != saved.Key {
+		return persistence.ErrCurrentFallbackScoreChanged
+	}
+	if saved.ReleaseID == nil {
+		result.Layout.Decision.Reason = saved.Reason
+		return nil
+	}
+	for _, release := range candidates.Layouts {
+		if release.ID != *saved.ReleaseID {
+			continue
+		}
+		result.StageIndex = candidates.FirstStage[release.ProviderKey]
+		result.Layout.ProviderReleaseID = &release.ID
+		result.Layout.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: release.ProviderKey}
+		for _, assignment := range saved.Assignments {
+			result.Layout.Assignments = append(result.Layout.Assignments, MatchingLayoutAssignment{
+				FileMemberID: assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID,
+			})
+		}
+		if !slices.Equal(matchingLayoutReviewAssignments(candidates.Layouts, result.Layout), saved.Assignments) {
+			return fmt.Errorf("current fallback selection positions do not match the saved decision")
+		}
+		return nil
+	}
+	return fmt.Errorf("current fallback selection outside the current universe")
 }
 
 // CurrentFallbackTerminalResult prepares the typed handoff; only the common
@@ -134,6 +196,12 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 		decision.Assignments = matchingLayoutReviewAssignments(selected, layout)
 		if len(decision.Assignments) != len(layout.Assignments) {
 			return result, fmt.Errorf("current fallback result omitted selected assignments")
+		}
+	}
+	if scored.reserved {
+		result.Scored = &persistence.ArtistScoreDecision{
+			Key: scored.ScoreKey, Outcome: string(decision.Outcome), GroupDecision: string(core.Decision),
+			Reason: core.Reason, ReleaseID: layout.ProviderReleaseID, Assignments: decision.Assignments,
 		}
 	}
 	result.Evidence, err = json.Marshal(map[string]any{

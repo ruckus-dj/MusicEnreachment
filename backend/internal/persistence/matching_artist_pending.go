@@ -43,6 +43,8 @@ type pendingArtistDecision struct {
 	Generation      int64     `json:"generation"`
 	Revision        int64     `json:"phase_revision"`
 	RecoveryVersion int       `json:"recovery_version"`
+	Fallback        bool      `json:"fallback,omitempty"`
+	ReservationJob  int64     `json:"reservation_job_id,omitempty"`
 }
 
 func (d ArtistScoreDecision) valid() bool {
@@ -69,20 +71,24 @@ func (d ArtistScoreDecision) valid() bool {
 // Compare the compact result to both the scorer's original envelope and
 // the reconstructed one. Track positions may be reused across copies.
 func (d ArtistScoreDecision) matches(input CurrentArtistCalculationInput, result CurrentArtistCalculationResult) bool {
+	if result.GroupID != input.GroupID || !slices.Equal(result.ReleaseIDs, input.Witness.ReleaseIDs) {
+		return false
+	}
+	_, err := matchingLayoutDecisionCandidateScope(input.Projection.Releases)
+	return err == nil && d.matchesEvidence(result.Evidence)
+}
+
+func (d ArtistScoreDecision) matchesEvidence(raw json.RawMessage) bool {
 	var evidence struct {
 		Key           string                    `json:"automatic_score_key"`
 		GroupDecision string                    `json:"group_decision"`
 		Reason        string                    `json:"decision_reason"`
 		Decision      persistedMatchingDecision `json:"evaluation_decision"`
 	}
-	if json.Unmarshal(result.Evidence, &evidence) != nil || evidence.Key != d.Key ||
+	if json.Unmarshal(raw, &evidence) != nil || evidence.Key != d.Key ||
 		evidence.GroupDecision != d.GroupDecision || evidence.Reason != d.Reason ||
 		evidence.Decision.Outcome != d.Outcome || evidence.Decision.Assignments == nil ||
-		!slices.Equal(evidence.Decision.Assignments, d.Assignments) || result.GroupID != input.GroupID ||
-		!slices.Equal(result.ReleaseIDs, input.Witness.ReleaseIDs) {
-		return false
-	}
-	if _, err := matchingLayoutDecisionCandidateScope(input.Projection.Releases); err != nil {
+		!slices.Equal(evidence.Decision.Assignments, d.Assignments) {
 		return false
 	}
 	selected := evidence.Decision.SelectedRelease
@@ -97,7 +103,7 @@ func (p currentArtistDeliveryPhase) pendingDecision(runID uuid.UUID, attempt int
 		return nil, nil
 	}
 	var d pendingArtistDecision
-	if decodeStrictJSON(p.Pending, &d) != nil || d.Version != 1 || !d.valid() || d.Order < 1 ||
+	if decodeStrictJSON(p.Pending, &d) != nil || d.Fallback || d.ReservationJob != 0 || d.Version != 1 || !d.valid() || d.Order < 1 ||
 		d.Generation < 1 || d.Revision < 1 || d.Attempt < 1 || d.Authority < 0 ||
 		d.RunID != runID || d.GroupID != p.GroupID || d.Attempt != attempt || d.Generation != p.Generation ||
 		d.Authority != p.Authority || d.Revision != p.Revision || p.Name != MatchingAcquisitionCurrentArtistCalculation ||
@@ -115,10 +121,16 @@ func (p currentArtistDeliveryPhase) pendingDecision(runID uuid.UUID, attempt int
 // wake consumes the parked owner's reservation, never the wake's own ID.
 func (o *currentArtistRoute) transferDecision(ctx context.Context, tx bun.Tx, next currentArtistTransition, jobID int64) (any, error) {
 	d := *o.decision
-	if next.job == nil || next.discard {
-		return nil, clearAutomaticScore(ctx, tx, d.GroupID, d.Key, o.owned.jobID)
+	previous := o.owned.jobID
+	if d.Fallback {
+		// A provider continuation or extra wake can claim a parked run
+		// without changing the last reservation owner.
+		previous, d.ReservationJob = d.ReservationJob, jobID
 	}
-	if next.phase != nil {
+	if next.job == nil || next.discard {
+		return nil, clearAutomaticScore(ctx, tx, d.GroupID, d.Key, previous)
+	}
+	if next.phase != nil || d.Fallback && next.advanceCursor != nil {
 		d.Revision++
 	}
 	raw, err := json.Marshal(d)
@@ -129,7 +141,7 @@ func (o *currentArtistRoute) transferDecision(ctx context.Context, tx bun.Tx, ne
 	err = tx.NewRaw(`UPDATE incoming_matching_generation
 		SET blocked_mb_scores=jsonb_set(blocked_mb_scores,ARRAY[?::text],to_jsonb(?::bigint),false)
 		WHERE group_id=? AND blocked_mb_scores->?::text=to_jsonb(?::bigint) RETURNING true`,
-		d.Key, jobID, d.GroupID, d.Key, o.owned.jobID).Scan(ctx, &moved)
+		d.Key, jobID, d.GroupID, d.Key, previous).Scan(ctx, &moved)
 	return string(raw), err
 }
 

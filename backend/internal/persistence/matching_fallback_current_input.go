@@ -46,14 +46,17 @@ type CurrentFallbackCalculationInput struct {
 
 type CurrentFallbackCalculationStart struct {
 	CurrentFallbackCalculationInput
+	Pending  *ArtistScoreDecision `json:"-"`
 	Order    int64
 	Revision int64
 }
 
 type CurrentFallbackCalculationResult struct {
-	Witness   CurrentFallbackInputV1
-	MemberIDs []domain.MediaVariantID
-	Evidence  json.RawMessage
+	Scored     *ArtistScoreDecision `json:"-"`
+	RecheckKey FallbackScoreKey     `json:"-"`
+	Witness    CurrentFallbackInputV1
+	MemberIDs  []domain.MediaVariantID
+	Evidence   json.RawMessage
 }
 
 type currentFallbackStageRanker func(int, []IncomingGroupingCapture, []catalogdb.MatchingRelease) ([]string, error)
@@ -69,6 +72,12 @@ func currentFallbackRanker(rank CurrentFallbackRanker) currentFallbackStageRanke
 
 type currentFallbackCalculationRoute struct {
 	commitRead bool
+	decision   *pendingArtistDecision
+	Pending    json.RawMessage `bun:"pending_artist_decision"`
+	Generation int64           `bun:"target_generation"`
+	Authority  int64           `bun:"authority_revision"`
+	Attempt    int             `bun:"attempt"`
+	CurrentJob *int64          `bun:"current_river_job_id"`
 	StartedAt  *time.Time      `bun:"started_at"`
 	GroupID    uuid.UUID       `bun:"group_id"`
 	Phase      string          `bun:"phase"`
@@ -102,7 +111,8 @@ func (route currentFallbackCalculationRoute) selection(plan policy.TypedFallback
 
 func readCurrentFallbackCalculationRoute(ctx context.Context, tx bun.Tx, runID uuid.UUID) (currentFallbackCalculationRoute, error) {
 	var route currentFallbackCalculationRoute
-	err := tx.NewRaw(`SELECT parent.started_at,target.group_id,phase.phase,phase.revision,phase.input,acquisition.intent
+	err := tx.NewRaw(`SELECT parent.started_at,target.group_id,phase.phase,phase.revision,phase.input,acquisition.intent,
+		run.pending_artist_decision,target.target_generation,target.authority_revision,parent.attempt,run.current_river_job_id
 		FROM matching_acquisition acquisition
 		JOIN matching_run run ON run.id=acquisition.run_id
 		JOIN operation parent ON parent.id=run.operation_id
@@ -111,6 +121,9 @@ func readCurrentFallbackCalculationRoute(ctx context.Context, tx bun.Tx, runID u
 		WHERE run.id=? AND run.operation_id=run.id AND run.quiesced_at IS NULL
 			AND acquisition.intent_version=3 AND run.immutable_plan->>'mode'='automatic'
 			AND (SELECT count(*) FROM matching_run_target WHERE run_id=run.id)=1`, runID).Scan(ctx, &route)
+	if err == nil && len(route.Pending) != 0 && currentFallbackDeliveryKind(route.Phase) != "" {
+		route.decision, err = route.decodeDecision(runID)
+	}
 	return route, err
 }
 
@@ -150,6 +163,12 @@ func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.
 			return ErrIncomingMatchConflict
 		}
 		start.Revision = route.Revision
+		if route.decision != nil {
+			start.Order = route.decision.Order
+			if scoring {
+				start.Pending = &route.decision.ArtistScoreDecision
+			}
+		}
 		start.CurrentFallbackCalculationInput, err = readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, currentFallbackRanker(rank))
 		if err != nil {
 			return err
@@ -157,7 +176,7 @@ func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.
 		// A ready nonterminal wake advances under its own order. Terminal
 		// scoring reads current inputs regardless of time spent in the queue.
 		// The dispatcher alone enforces the acquisition cutoff.
-		if scoring || !start.Exhausted {
+		if route.decision == nil && (scoring || !start.Exhausted) {
 			if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
 				return fmt.Errorf("allocate current fallback calculation order: %w", err)
 			}
@@ -174,6 +193,9 @@ func readCurrentFallbackCalculationForCommitTx(ctx context.Context, tx bun.Tx, r
 	}
 	if err != nil {
 		return CurrentFallbackCalculationInput{}, err
+	}
+	if route.Phase == MatchingAcquisitionCurrentFallbackCalculation && !route.matchesStart(start) {
+		return CurrentFallbackCalculationInput{}, ErrIncomingMatchConflict
 	}
 	route.commitRead = true
 	return readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, func(index int, _ []IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {

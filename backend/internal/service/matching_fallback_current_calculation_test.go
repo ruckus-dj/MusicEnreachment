@@ -204,9 +204,19 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		if got, err := provider.Candidates(t.Context(), members, domain.CacheOnly); err != nil || len(got.Releases) != 0 {
 			t.Fatalf("accepted empty stage: %v, releases=%d", err, len(got.Releases))
 		}
+		empty := persistence.CurrentFallbackCalculationInput{
+			Target: persistence.CurrentArtistCalculationInput{PairThreshold: .7, ScoringCaptures: captures},
+			Stages: provider.Stages, Exhausted: true,
+		}
+		if key, err := currentFallbackScoreKey(t.Context(), empty); err != nil || key == "" {
+			t.Fatalf("confirmed empty stage has no key: %v", err)
+		}
 		stage.Fact.Stage.Query = "different query"
 		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
 			t.Errorf("unconfirmed stage: %v", err)
+		}
+		if key, err := currentFallbackScoreKey(t.Context(), empty); err != nil || key != "" {
+			t.Fatalf("unconfirmed empty stage returned a key: %q, %v", key, err)
 		}
 	})
 	baseInput := persistence.CurrentFallbackCalculationInput{
@@ -322,9 +332,18 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
 		input.Target.GroupID = uuid.New()
-		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", matchingLayoutIncomingRelease("peer", 1, "{}")), makeStage(1, "track", full)}
+		peer := matchingLayoutIncomingRelease("peer", 1, "{}")
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", peer), makeStage(1, "track", full)}
 		input.Stages[1].Witness.Recovery = true
-		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		var reserved string
+		reserve := func(key string) error {
+			if reserved != "" {
+				t.Fatal("resumed fallback attempted another score reservation")
+			}
+			reserved = key
+			return nil
+		}
+		result, err := calculateCurrentFallbackLayout(t.Context(), input, reserve, nil)
 		if err != nil || result.StageIndex != 1 || !result.Layout.Decision.tied || result.Layout.Decision.ReleaseID != full.ProviderKey {
 			t.Fatalf("wrong recovery winner: %+v, %v", result, err)
 		}
@@ -336,6 +355,45 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		if err != nil || decision.Outcome != MatchingDecisionOutcomeUnique || len(decision.Assignments) != 1 ||
 			decision.Assignments[0].ProviderTrackID != full.Tracks[0].ID {
 			t.Fatalf("tie outcome: %+v, %v", decision, err)
+		}
+		saved := terminal.Scored
+		if saved == nil || reserved == "" || saved.Key != reserved || saved.Outcome != "unique" {
+			t.Fatalf("missing reserved decision: %+v", saved)
+		}
+		// Different discovery order, identical competitors. Rebuild provenance
+		// and positions from this delivery without another score.
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full), makeStage(1, "track", peer)}
+		restored, err := calculateCurrentFallbackLayout(t.Context(), input, reserve, saved)
+		if err != nil || restored.Layout.ScoredPairs != 0 || restored.StageIndex != 0 {
+			t.Fatalf("resume: %+v, %v", restored, err)
+		}
+		fresh, err := CurrentFallbackTerminalResult(input, restored)
+		if err != nil || fresh.Scored != nil || !slices.Equal(fresh.Evidence, terminal.Evidence) ||
+			fresh.Witness.SelectedStageIndex == nil || *fresh.Witness.SelectedStageIndex != 0 {
+			t.Fatalf("stale provenance or changed decision: %+v, %v", fresh, err)
+		}
+		bad := *saved
+		bad.Assignments = slices.Clone(saved.Assignments)
+		bad.Assignments[0].Position++
+		if _, err := calculateCurrentFallbackLayout(t.Context(), input, reserve, &bad); err == nil {
+			t.Fatal("accepted a saved assignment outside its original position")
+		}
+		input.Stages[1].Projection.Releases = nil
+		if key, err := currentFallbackScoreKey(t.Context(), input); err != nil || key != "" {
+			t.Fatalf("incomplete scope returned a key: %q, %v", key, err)
+		}
+		if _, err := calculateCurrentFallbackLayout(t.Context(), input, reserve, saved); !errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) || errors.Is(err, persistence.ErrCurrentFallbackScoreChanged) {
+			t.Fatalf("missing hydration discarded the pending decision: %v", err)
+		}
+		input.Stages[1] = makeStage(1, "track", matchingLayoutIncomingRelease("peer", 2, "{}"))
+		for _, stages := range [][]persistence.CurrentFallbackStageInput{input.Stages, nil} {
+			input.Stages = stages
+			if key, err := currentFallbackScoreKey(t.Context(), input); err != nil || key == "" || key == reserved {
+				t.Fatalf("changed universe not detected: %q, %v", key, err)
+			}
+			if _, err := calculateCurrentFallbackLayout(t.Context(), input, reserve, saved); !errors.Is(err, persistence.ErrCurrentFallbackScoreChanged) {
+				t.Fatalf("changed universe retained the pending decision: %v", err)
+			}
 		}
 	})
 	t.Run("missing hydration fails closed even when another stage has the edition", func(t *testing.T) {
@@ -380,7 +438,7 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		input.Stages = []persistence.CurrentFallbackStageInput{
 			makeStage(0, "album", reject("first")), makeStage(1, "track", last),
 		}
-		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		result, err := calculateCurrentFallbackLayout(t.Context(), input, func(string) error { return nil }, nil)
 		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionNone || result.Layout.ScoredPairs != 2 {
 			t.Fatalf("fallback did not score both nonqualifying editions: %+v, %v", result, err)
 		}
@@ -389,6 +447,17 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		if err != nil || terminal.Witness.Completion != "exhausted" || terminal.Witness.SelectedStageIndex != nil ||
 			inventory == nil || inventory.StageIndex != 1 || !slices.Equal(inventory.ReleaseIDs, []string{last.ProviderKey}) {
 			t.Fatalf("wrong no-match review inventory: %+v, %v", terminal.Witness, err)
+		}
+		if terminal.Scored == nil || terminal.Scored.Outcome != "infeasible" || terminal.Scored.Assignments == nil {
+			t.Fatalf("missing reserved no-match: %+v", terminal.Scored)
+		}
+		restored, err := calculateCurrentFallbackLayout(t.Context(), input, nil, terminal.Scored)
+		if err != nil || restored.Layout.ScoredPairs != 0 {
+			t.Fatalf("resumed no-match: %+v, %v", restored, err)
+		}
+		fresh, err := CurrentFallbackTerminalResult(input, restored)
+		if err != nil || fresh.Scored != nil || !slices.Equal(fresh.Evidence, terminal.Evidence) {
+			t.Fatalf("changed no-match: %+v, %v", fresh, err)
 		}
 	})
 }

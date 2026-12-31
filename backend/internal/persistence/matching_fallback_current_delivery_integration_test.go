@@ -243,7 +243,8 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 }
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
-	for _, scenario := range []string{"complete", "two cache settlements before run CAS", "last recording", "incomplete search", "manual decision",
+	for _, scenario := range []string{"complete", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
+		"two cache settlements before run CAS", "last recording", "incomplete search", "manual decision",
 		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
 		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
 	}
@@ -317,10 +318,12 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		}
 	}
 	settlementRace := scenario == "two cache settlements before run CAS"
-	if !settlementRace && scenario != "complete" && scenario != "startup superseded" {
+	postScore := strings.HasPrefix(scenario, "post-score ")
+	fullPlan := scenario == "complete" || postScore
+	if !settlementRace && !fullPlan && scenario != "startup superseded" {
 		ackFallbackGeneration(t, f)
 	}
-	deadlineCase := !settlementRace && scenario != "complete" && scenario != "recording outage"
+	deadlineCase := !settlementRace && !fullPlan && scenario != "recording outage"
 	expiry := scenario == "late release success"
 	unrelated := scenario == "unrelated late recording"
 	stage := 0
@@ -694,6 +697,20 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
 		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
 	}
+	if postScore {
+		saveCard(recordingKey, card, recordingGraph, nil)
+		wake()
+		for index := 1; index < len(plan.Stages); index++ {
+			acceptFallbackFixtureSearch(t, f, cache, index, "", "")
+			wake()
+		}
+		countScorers(1)
+		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client}
+		acquisition = service.NewMatchingAcquisitionService(observer, observer, client)
+		scorer = jobs.NewCurrentFallbackCalculationWorker(acquisition, observer, operations)
+		observer.run(scenario, wake, score)
+		return
+	}
 	if settlementRace {
 		// Admit the two direct lookups using the actual missing-input witness.
 		// The separate browse planner is not part of this writer-order test.
@@ -903,6 +920,240 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	if completed.Completion != "exhausted" || completed.Searches != len(plan.Stages) ||
 		completed.Scored != len(plan.Stages) || completed.Selected == nil || *completed.Selected != 0 || completed.AppliedUse != 1 {
 		t.Fatalf("full edition did not finish all queries with first-stage provenance and recording proof: %+v", completed)
+	}
+}
+
+// The first worker has finished its layout when an unrelated folder commits
+// a SHA. Only the real publisher and dispatcher decide what survives that race.
+type fallbackScoreObserver struct {
+	*persistence.SetupManagerRepository
+	t                  *testing.T
+	fixture            fallbackSQLRun
+	client             persistence.RiverInserter
+	key                string
+	job                int64
+	start              persistence.CurrentFallbackCalculationStart
+	reserved, scored   int
+	resumed, published int
+}
+
+func (o *fallbackScoreObserver) PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error) {
+	return nil, errors.New("unexpected provider request after exhausted fallback")
+}
+
+func (o *fallbackScoreObserver) ReleaseAutomaticScore(context.Context, uuid.UUID, int64) error {
+	return errors.New("released the fallback reservation outside settlement")
+}
+
+func (o *fallbackScoreObserver) ReserveAutomaticScore(ctx context.Context, group uuid.UUID, key string, job int64) error {
+	if group != o.fixture.admission.GroupID || key == "" || key == o.key || job == o.job || o.reserved != o.scored {
+		o.t.Fatal("duplicate or misdirected fallback reservation")
+	}
+	if err := o.SetupManagerRepository.ReserveAutomaticScore(ctx, group, key, job); err != nil {
+		return err
+	}
+	o.key, o.job = key, job
+	o.reserved++
+	return nil
+}
+
+func (o *fallbackScoreObserver) ReconsiderCurrentFallbackDelivery(ctx context.Context, client persistence.RiverInserter,
+	runID uuid.UUID, delivery persistence.CurrentFallbackCalculationDelivery, order int64, cause error,
+) (bool, error) {
+	if delivery.JobID == o.job {
+		if delivery.Scored == nil || delivery.Scored.Key != o.key || order != o.start.Order || !errors.Is(cause, persistence.ErrMatchingTargetNeedsRefresh) {
+			o.t.Fatal("lost the scored fallback decision before parking")
+		}
+	} else if delivery.Scored != nil {
+		o.t.Fatal("a later delivery claimed a new score without reserving it")
+	}
+	return o.SetupManagerRepository.ReconsiderCurrentFallbackDelivery(ctx, client, runID, delivery, order, cause)
+}
+
+func (o *fallbackScoreObserver) PublishCurrentFallbackCalculationForDelivery(ctx context.Context, runID uuid.UUID,
+	delivery persistence.CurrentFallbackCalculationDelivery, start persistence.CurrentFallbackCalculationStart,
+	result persistence.CurrentFallbackCalculationResult,
+) (bool, error) {
+	if result.Scored != nil {
+		if start.Pending != nil || start.Order <= o.start.Order || result.Scored.Key != o.key || delivery.JobID != o.job ||
+			o.reserved != o.scored+1 || result.Scored.Outcome != "unique" {
+			o.t.Fatal("unexpected fallback score or reservation")
+		}
+		o.start = start
+		o.scored++
+		if o.scored == 1 {
+			o.invalidateOtherFolder()
+		}
+	} else {
+		if start.Pending == nil || start.Pending.Key != o.key || delivery.JobID == o.job || start.Order != o.start.Order {
+			o.t.Fatal("fallback resume lost its original decision")
+		}
+		o.resumed++
+	}
+	changed, err := o.SetupManagerRepository.PublishCurrentFallbackCalculationForDelivery(ctx, runID, delivery, start, result)
+	if result.Scored != nil && o.scored == 1 && (changed || !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh)) {
+		o.t.Fatalf("expected a post-score dirty conflict: changed=%t err=%v", changed, err)
+	}
+	if changed {
+		o.published++
+	}
+	return changed, err
+}
+
+func (o *fallbackScoreObserver) invalidateOtherFolder() {
+	t, f := o.t, o.fixture
+	inventory := persistence.NewSourceInventoryRepository(f.db)
+	roots, err := inventory.ListSourceRoots(f.ctx)
+	if err != nil || len(roots) != 1 {
+		t.Fatalf("read fixture root: %v", err)
+	}
+	root := &roots[0]
+	location := insertAnalysisLocation(t, f.ctx, f.db, root.ID, "other/b.flac", 2048, probeMtime())
+	work := normalizedWork(t, f.ctx, inventory, root, location, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
+	op := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
+	admitAndRunNormalizedAnalysis(t, f.ctx, f.db, inventory, o.client, op)
+	attempt, err := inventory.ClaimSourceAnalysisStep(f.ctx, persistence.SourceStepClaim{
+		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID, Step: persistence.SourceStepSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(work.ID[:])
+	if _, err := inventory.ApplySourceSHA256(f.ctx, persistence.SourceSHA256Apply{
+		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+		StepAttempt: attempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (o *fallbackScoreObserver) run(scenario string, wake func(), score func(int64)) {
+	t, f := o.t, o.fixture
+	ctx := f.ctx
+	before := readQuiescedMatchingGraph(t, f)
+	check := func(state string, pending bool, writes int) int64 {
+		t.Helper()
+		graph := readQuiescedMatchingGraph(t, f)
+		var ok bool
+		err := f.db.NewRaw(`SELECT CASE WHEN ? THEN
+			r.pending_artist_decision->>'fallback'='true'
+			AND r.pending_artist_decision->>'automatic_score_key'=?::text
+			AND (r.pending_artist_decision->>'reservation_job_id')::bigint=r.current_river_job_id
+			AND (r.pending_artist_decision->>'phase_revision')::bigint=a.revision
+			AND (r.pending_artist_decision->>'calculation_order')::bigint=?
+			AND g.blocked_mb_scores=jsonb_build_object(?::text,r.current_river_job_id)
+		ELSE r.pending_artist_decision IS NULL AND g.blocked_mb_scores='{}'::jsonb END
+		AND NOT EXISTS (SELECT FROM provider_musicbrainz_delivery)
+		AND (SELECT count(*) FROM matching_delivery WHERE run_id=r.id AND consumed_at IS NULL)=
+			CASE WHEN r.state='succeeded' THEN 0 ELSE 1 END
+		AND (r.state='succeeded' OR EXISTS (
+			SELECT FROM matching_delivery d JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.run_id=r.id AND d.consumed_at IS NULL AND d.river_job_id=r.current_river_job_id
+			AND j.kind=CASE WHEN r.state='waiting_provider' THEN 'matching_evaluation_v1' ELSE 'matching_fallback_calculation_v1' END))
+		FROM matching_run r JOIN matching_acquisition a ON a.run_id=r.id
+		JOIN incoming_matching_generation g ON g.group_id=? WHERE r.id=?`,
+			pending, o.key, o.start.Order, o.key, f.admission.GroupID, f.runID).Scan(ctx, &ok)
+		if err != nil || !ok || graph.RunState != state || graph.Dependencies != before.Dependencies ||
+			graph.Registrations != before.Registrations || graph.Evaluations != writes || graph.ApplyRequests != writes ||
+			o.published != writes || graph.CurrentJob == nil {
+			t.Fatalf("fallback ownership at %s: %+v writes=%d err=%v", state, graph, o.published, err)
+		}
+		return *graph.CurrentJob
+	}
+	first := currentFallbackRunningJob(t, f)
+	score(first)
+	wait := check("waiting_provider", true, 0)
+	if scenario == "post-score recovery" {
+		if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, wait); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := f.repository.RecoverMatchingRuntimeForTerminalJob(ctx, o.client, wait); err != nil {
+				t.Fatal(err)
+			}
+		}
+		replacement := check("waiting_provider", true, 0)
+		// An expedited wake takes over the run while the reservation is
+		// still owned by the parked delivery. It must move that exact key.
+		var extra int64
+		if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
+			VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1,now()) RETURNING id`,
+			(persistence.MatchingEvaluationWakeArgs{}).Kind(), persistence.MatchingLocalQueue, f.runID).Scan(ctx, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`,
+			f.runID, extra); err != nil {
+			t.Fatal(err)
+		}
+		acquisition := service.NewMatchingAcquisitionService(o, o, o.client)
+		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, extra, 1); err != nil || !handled || !changed {
+			t.Fatalf("expedited fallback wake: %t %t %v", handled, changed, err)
+		}
+		if replacement == wait || check("waiting_provider", true, 0) == replacement {
+			t.Fatal("missing or dirty wake was not replaced")
+		}
+	}
+	// B has no metadata yet. Keep the synthetic revision of the ready A.
+	if err := persistence.NewIncomingGroupingRepository(f.db).RefreshIfNeeded(ctx, func(_ []persistence.IncomingGroupingCapture,
+		current []persistence.IncomingGroupingGroup,
+	) ([]persistence.IncomingGroupingGroup, error) {
+		return current, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wake()
+	score(first) // The previous worker cannot release its successor's key.
+	check("queued", true, 0)
+	next := currentFallbackRunningJob(t, f)
+	wantScores, wantResumes, writes := 1, 0, 1
+	switch scenario {
+	case "post-score threshold", "post-score restored":
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.01')
+			ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+			t.Fatal(err)
+		}
+		score(next)
+		check("waiting_provider", true, 0)
+		if o.reserved != 1 {
+			t.Fatal("changed key was scored before redispatch")
+		}
+		restored := scenario == "post-score restored"
+		if restored {
+			if _, err := f.db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='matching_pair_threshold'`,
+				fmt.Sprint(o.start.Target.PairThreshold)); err != nil {
+				t.Fatal(err)
+			}
+			wantResumes = 1
+		} else {
+			wantScores = 2
+		}
+		wake()
+		check("queued", restored, 0)
+		next = currentFallbackRunningJob(t, f)
+	case "post-score manual":
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`,
+			f.admission.GroupID); err != nil {
+			t.Fatal(err)
+		}
+		writes = 0
+	default:
+		wantResumes = 1
+	}
+	score(next)
+	score(next)
+	check("succeeded", false, writes)
+	if o.reserved != wantScores || o.scored != wantScores || o.resumed != wantResumes {
+		t.Fatalf("fallback reservations=%d scores=%d resumes=%d", o.reserved, o.scored, o.resumed)
+	}
+	if writes == 1 {
+		assertCurrentFallbackPublished(t, f, o.start, true)
+		var fresh bool
+		if err := f.db.NewRaw(`SELECT e.grouping_epoch=s.revision AND NOT s.needs_refresh
+			AND e.evaluation_evidence->>'automatic_score_key'=? AND e.current_fallback_input->>'selected_stage_index'='0'
+			FROM incoming_match_evaluation e CROSS JOIN incoming_grouping_state s WHERE s.singleton AND e.target_run_id=?`,
+			o.key, f.runID).Scan(ctx, &fresh); err != nil || !fresh {
+			t.Fatalf("published stale fallback evidence: %v", err)
+		}
 	}
 }
 

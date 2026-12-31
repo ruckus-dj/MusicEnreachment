@@ -1,0 +1,83 @@
+package persistence
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// Only a complete projection with a different key permits another score.
+// Missing cards, a dirty target and a changed witness alone do not.
+var ErrCurrentFallbackScoreChanged = fmt.Errorf("fallback score projection changed: %w", ErrCurrentFallbackCalculationInputsChanged)
+
+func (route currentFallbackCalculationRoute) decodeDecision(runID uuid.UUID) (*pendingArtistDecision, error) {
+	var d pendingArtistDecision
+	if decodeStrictJSON(route.Pending, &d) != nil || !d.Fallback || d.Version != 1 || d.RecoveryVersion != 0 ||
+		!d.valid() || d.Order < 1 || d.ReservationJob < 1 || d.RunID != runID || d.GroupID != route.GroupID ||
+		d.Attempt != route.Attempt || d.Authority != route.Authority || d.Generation != route.Generation ||
+		d.Revision != route.Revision || route.CurrentJob == nil ||
+		route.Phase == MatchingAcquisitionCurrentFallbackCalculation && d.ReservationJob != *route.CurrentJob {
+		return nil, errors.New("invalid pending fallback decision")
+	}
+	canonical, err := json.Marshal(d)
+	if err != nil || !sameJSONValue(canonical, route.Pending) {
+		return nil, errors.New("invalid pending fallback decision format")
+	}
+	return &d, nil
+}
+
+func (route currentFallbackCalculationRoute) matchesStart(start CurrentFallbackCalculationStart) bool {
+	d := route.decision
+	if d == nil {
+		return start.Pending == nil
+	}
+	return start.Order == d.Order && reflect.DeepEqual(start.Pending, &d.ArtistScoreDecision)
+}
+
+func (route currentFallbackCalculationRoute) obsoleteDecision(generation currentFallbackGeneration) bool {
+	return route.decision != nil && route.decision.Order <= generation.Committed
+}
+
+// First displacement after scoring. transferDecision will CAS the exact
+// reservation in the transaction consuming this delivery and issuing its wake.
+func (o *currentArtistRoute) attachFallbackDecision(route currentFallbackCalculationRoute, delivery CurrentFallbackCalculationDelivery, order int64) error {
+	if delivery.Scored == nil {
+		if o.decision != nil && order != 0 && order != o.decision.Order {
+			return errors.New("fallback decision order changed")
+		}
+		return nil
+	}
+	if o.decision != nil || route.Phase != MatchingAcquisitionCurrentFallbackCalculation ||
+		order < 1 || !delivery.Scored.valid() || route.Attempt != delivery.Attempt || delivery.JobID != o.owned.jobID {
+		return errors.New("invalid displaced fallback decision")
+	}
+	o.decision = &pendingArtistDecision{
+		ArtistScoreDecision: *delivery.Scored, Version: 1, Fallback: true, ReservationJob: delivery.JobID,
+		RunID: o.operation.ID, GroupID: route.GroupID, Attempt: delivery.Attempt, Order: order,
+		Generation: route.Generation, Revision: route.Revision, Authority: route.Authority,
+	}
+	return nil
+}
+
+// Generic failure bypasses route.transition. The target generations, operation,
+// run and registration are already locked. Never clear an unproven attempt.
+func retireFallbackDecision(ctx context.Context, tx bun.Tx, runID uuid.UUID) error {
+	route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	d := route.decision
+	if d == nil {
+		return errors.New("missing fallback decision at settlement")
+	}
+	if err := clearAutomaticScore(ctx, tx, d.GroupID, d.Key, d.ReservationJob); err != nil {
+		return err
+	}
+	return writeCurrentMatchingRow(ctx, tx, "retire fallback decision",
+		`UPDATE matching_run SET pending_artist_decision=NULL WHERE id=? AND pending_artist_decision IS NOT NULL`, runID)
+}

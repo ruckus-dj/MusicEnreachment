@@ -136,6 +136,26 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 			evidence: result.Evidence, fallbackWitness: encoded,
 			reviewOnly: reviewOnly, outcome: outcome.Outcome,
 		}
+		decision := result.Scored
+		if start.Pending != nil {
+			if decision != nil {
+				return errors.New("fallback decision scored twice")
+			}
+			decision = start.Pending
+		}
+		if decision != nil {
+			if result.RecheckKey == nil || !decision.valid() || !decision.matchesEvidence(result.Evidence) {
+				return errors.New("invalid fallback score decision")
+			}
+			key, err := result.RecheckKey(ctx, live)
+			if err != nil {
+				return err
+			}
+			if key != decision.Key {
+				return ErrCurrentFallbackCalculationInputsChanged
+			}
+			publication.artistScoreKey, publication.artistResumed = decision.Key, start.Pending != nil
+		}
 		for _, stage := range live.Stages {
 			publication.recordingUse = append(publication.recordingUse, currentMatchingRecordingUse{
 				phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index,

@@ -96,6 +96,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	if err != nil || delivery == nil {
 		return handled, false, err
 	}
+	delivery.RecheckKey = currentFallbackScoreKey
 	if delivery.RetryFresh {
 		timing.enter(ctx, "recovery")
 		changed, err = repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, persistence.ErrCurrentFallbackScopeChanged)
@@ -243,9 +244,15 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	}
 	guard := automaticScoreGuard{store: publisher, group: start.Target.GroupID, job: jobID}
 	timing.enter(ctx, "layout")
-	layout, err := calculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput, guard.reserve(ctx))
+	layout, err := calculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput, guard.reserve(ctx), start.Pending)
 	if err != nil {
 		timing.enter(ctx, "recovery")
+		if start.Pending != nil {
+			if errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) {
+				return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order, err)
+			}
+			return false, err
+		}
 		return false, guard.interrupted(ctx, err)
 	}
 	timing.enter(ctx, "terminal")
@@ -258,22 +265,32 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if err != nil {
 		return false, err
 	}
+	// Once scored, only settlement may transfer or retire the reservation.
+	hasDecision := result.Scored != nil || start.Pending != nil
+	if hasDecision {
+		result.RecheckKey = currentFallbackScoreKey
+	}
 	if err := ctx.Err(); err != nil {
 		timing.enter(ctx, "recovery")
+		if hasDecision {
+			return false, err
+		}
 		return false, guard.interrupted(ctx, err)
 	}
 	timing.enter(ctx, "publish")
 	changed, err = publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
 	if err != nil {
 		timing.enter(ctx, "recovery")
-		if errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		reconsider := *delivery
+		reconsider.Scored = result.Scored
+		if !hasDecision && (errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict)) {
 			if clearErr := publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID); clearErr != nil {
 				return false, errors.Join(err, clearErr)
 			}
 		}
-		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
+		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, reconsider, start.Order, err)
 	}
-	if !changed {
+	if !changed && !hasDecision {
 		timing.enter(ctx, "recovery")
 		return false, publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID)
 	}
