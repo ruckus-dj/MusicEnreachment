@@ -237,8 +237,16 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 // after CURRENT and compares the delivery again, like publication settlement.
 func lockPublishedSearch(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time) (uuid.UUID, error) {
 	provider, until, err := publishedSearchLease(ctx, tx, args, now)
+	// Only defer expiry to the final locked checkpoint check for a bounded
+	// MusicBrainz execution. Local and unstamped reads still require time.
+	d, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
 	if err == nil && !until.After(now) {
-		return uuid.Nil, ErrIncomingMatchConflict
+		if args.Code != "musicbrainz" || d == nil {
+			return uuid.Nil, ErrIncomingMatchConflict
+		}
+		if err := checkPublishedWorkerDeadline(ctx); err != nil {
+			return uuid.Nil, err
+		}
 	}
 	return provider, err
 }

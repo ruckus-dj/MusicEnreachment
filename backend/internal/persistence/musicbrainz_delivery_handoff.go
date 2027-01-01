@@ -103,7 +103,7 @@ func (d *musicBrainzDelivery) transfer(ctx context.Context, tx bun.Tx, next int6
 			`UPDATE catalog_search_schedule SET mb_river_job_id=n.id,retry_after=GREATEST(retry_after,n.scheduled_at+interval '15 minutes')
 			FROM river_job n
 			WHERE release_id=? AND code='musicbrainz' AND delivery_id=? AND source_id=?
-			AND configuration_identity=? AND retry_after>clock_timestamp() AND NOT edition_reserved AND mb_river_job_id=? AND n.id=?`,
+			AND configuration_identity=? AND `+publishedTransferLease+` AND NOT edition_reserved AND mb_river_job_id=? AND n.id=?`,
 			a.ReleaseID, o.id, a.SourceID, a.ConfigurationIdentity, old, next)
 	case *FallbackArtistCatalogArgs:
 		return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "move fallback artist job",

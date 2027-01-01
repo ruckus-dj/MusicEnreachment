@@ -36,7 +36,7 @@ func (repository *ProviderCacheRepository) ReadPublishedSearch(ctx context.Conte
 		}
 		live := until.After(now)
 		retry = args.Code == "musicbrainz" && d != nil && d.job != nil && d.job.Attempt > 0 && d.job.AttemptedAt != nil &&
-			until.Before(d.job.AttemptedAt.Add(15*time.Minute))
+			(!live || until.Before(d.job.AttemptedAt.Add(15*time.Minute)))
 		if !live && !retry {
 			return ErrIncomingMatchConflict
 		}
@@ -110,7 +110,7 @@ func (repository *ProviderCacheRepository) ScorePublishedSearch(ctx context.Cont
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, album); err != nil {
 			return err
 		}
-		owner, err := lockPublishedExecution(ctx, tx, args)
+		owner, err := lockPublishedExecution(ctx, tx, args, now)
 		if err != nil {
 			return err
 		}
@@ -149,7 +149,7 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, expected); err != nil {
 			return err
 		}
-		owner, err := lockPublishedExecution(ctx, tx, args)
+		owner, err := lockPublishedExecution(ctx, tx, args, now)
 		if err != nil {
 			return err
 		}

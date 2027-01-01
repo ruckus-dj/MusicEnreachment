@@ -137,10 +137,12 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		args.DeliveryID, first).Scan(ctx, &expiredAt, &noJournal); err != nil || !noJournal {
 		t.Fatalf("expected initial owner without a journal: %v", err)
 	}
-	if _, err := cache.ReadPublishedSearch(bind(root, album), args, expiredAt); !errors.Is(err, ErrIncomingMatchConflict) {
+	initial, stopInitial := context.WithTimeout(bind(root, album), 15*time.Minute)
+	defer stopInitial()
+	if _, err := cache.ReadPublishedSearch(initial, args, expiredAt); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("expired initial owner without a journal: %v", err)
 	}
-	if err := search(bind(root, album)); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
+	if err := search(initial); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
 		t.Fatalf("expired reservation: %v calls=%d", err, calls)
 	}
 	exec(`UPDATE catalog_search_schedule SET retry_after=clock_timestamp()+interval '1 minute',mb_river_job_id=NULL WHERE delivery_id=?`, args.DeliveryID)
@@ -471,7 +473,10 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	}
 	root = lateClaim(first, root.Attempt) // only the 404 survived NOWAIT
 	reject(delivery, false)
-	delivery = bind(root, album)
+	late, stopLate := context.WithTimeout(bind(root, album), 15*time.Minute)
+	defer stopLate()
+	delivery = late
+	exec(`UPDATE catalog_search_schedule SET retry_after=clock_timestamp()-interval '1 second' WHERE delivery_id=?`, args.DeliveryID)
 	miss(delivery, true)
 	if _, err := provider.SearchArtists(delivery, "prefix", 0, 1); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || pages != 0 || calls != 0 {
 		t.Fatalf("continuation after release miss: %v pages=%d calls=%d", err, pages, calls)
@@ -665,6 +670,13 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 	var previous deliverydiagnostic.ExecutionStamp
 	var delivery context.Context
 	var retained bool
+	// Model the gap between River's claim clock and the worker deadline.
+	// Cross both the service and database clocks without sleeping.
+	expire := func() {
+		t.Helper()
+		exec(`UPDATE catalog_search_schedule SET retry_after=LEAST(?::timestamptz,clock_timestamp())-interval '1 second'
+			WHERE delivery_id=?`, now, args.DeliveryID)
+	}
 	for i, target := range []string{"river_nowait", "local_release", ""} {
 		if target == "" {
 			// A foreground job can arrive before recovery or after the first
@@ -698,7 +710,14 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 					FROM catalog_search_schedule WHERE delivery_id=?`, args.DeliveryID).Scan(ctx, &minimum); err != nil {
 					t.Fatal(err)
 				}
-				err := run(claim, f.cache, args, now, func(ctx context.Context, _ PublishedAlbum) (PublishedSearchResult, error) {
+				workerNow := now
+				if !prewire {
+					// At first read even the claim-based renewal has expired.
+					// The actual worker timeout starts only after the claim.
+					workerNow = stamp.AttemptedAt.Add(15 * time.Minute)
+					expire()
+				}
+				err := run(claim, f.cache, args, workerNow, func(ctx context.Context, _ PublishedAlbum) (PublishedSearchResult, error) {
 					if !prewire {
 						t.Fatal("foreground work did not prevent evaluation")
 					}
@@ -706,6 +725,7 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 						FROM catalog_search_schedule WHERE delivery_id=?`, stamp.AttemptedAt, args.DeliveryID).Scan(ctx, &retained); err != nil || !retained {
 						t.Fatalf("short reservation did not follow the execution start: %v", err)
 					}
+					expire()
 					enqueue()
 					_, err := provider.SearchArtists(ctx, "another page", 0, 1)
 					return PublishedSearchResult{}, err
@@ -776,9 +796,18 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 				t.Fatalf("renewal inside a pinned snapshot: %v", err)
 			}
 		}
+		deliveryBeforeRetry := delivery
 		previous, delivery = stamp, claim
 		var competitor bun.Tx
 		err := run(claim, f.cache, args, now, func(ctx context.Context, current PublishedAlbum) (PublishedSearchResult, error) {
+			if target == "" {
+				expire() // Replay, scoring and completion must all keep the same owner.
+				stale, cancel := context.WithTimeout(deliveryBeforeRetry, 15*time.Minute)
+				defer cancel()
+				if err := RetainPublishedSearch(stale, args, time.Minute); !errors.Is(err, ErrIncomingMatchConflict) {
+					t.Fatalf("superseded execution crossed expiry: %v", err)
+				}
+			}
 			found, err := provider.SearchArtists(ctx, "fixture", 0, 1)
 			if err != nil || string(found.Raw) != page || sends != 1 {
 				t.Fatalf("accepted page: sends=%d err=%v", sends, err)
@@ -794,6 +823,12 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 				})
 			if err != nil || got.Target != proposal.Target || len(got.Pairs) != 1 {
 				t.Fatalf("positive trial: %v", err)
+			}
+			if target == "" {
+				if err := db.NewRaw(`SELECT retry_after<=clock_timestamp() FROM catalog_search_schedule
+					WHERE delivery_id=?`, args.DeliveryID).Scan(ctx, &retained); err != nil || !retained {
+					t.Fatalf("replay or score slid the lease: %v", err)
+				}
 			}
 			checkPublishedLog(t, &logs, stamp, map[string]any{"phase": "score", "owner_verified": true, "admitted": true,
 				"replayed": false, "score_outcome": "positive", "commit": "unconfirmed", "success": true})

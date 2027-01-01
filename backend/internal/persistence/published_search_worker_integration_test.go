@@ -27,7 +27,10 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 				return evaluate(ctx, album)
 			},
 		}}
-		err := worker.Work(ctx, &river.Job[persistence.PublishedSearchArgs]{Args: args})
+		job := &river.Job[persistence.PublishedSearchArgs]{Args: args}
+		ctx, stop := context.WithTimeout(ctx, worker.Timeout(job))
+		defer stop()
+		err := worker.Work(ctx, job)
 		var cancel *river.JobCancelError
 		if errors.As(err, &cancel) {
 			return errors.New("published search cancelled instead of retrying")
