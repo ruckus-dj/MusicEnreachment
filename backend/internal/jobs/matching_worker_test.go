@@ -14,6 +14,36 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
+func TestCurrentFallbackWorkerBudgets(t *testing.T) {
+	calculation := persistence.CurrentFallbackCalculationJobArgs{}
+	if timeout := (&CurrentFallbackCalculationWorker{}).Timeout(nil); timeout != 120*time.Second || calculation.InsertOpts().MaxAttempts != 1 {
+		t.Fatalf("calculation timeout=%s opts=%+v", timeout, calculation.InsertOpts())
+	}
+	local := persistence.MatchingLocalQueue
+	tag := persistence.MatchingAcquisitionCurrentFallbackWait
+	for _, tc := range []struct {
+		queue    string
+		tags     []string
+		recovery int
+		want     time.Duration
+	}{
+		{local, nil, 0, 0},
+		{local, []string{"artist_current_calculation"}, 0, 0},
+		{local, []string{"other", tag}, 0, 180 * time.Second},
+		{local, []string{tag}, 1, 30 * time.Minute},
+		{persistence.MusicBrainzFetchQueue, []string{tag}, 0, 30 * time.Minute},
+		{"other", []string{tag}, 0, 0},
+	} {
+		job := &river.Job[service.MatchingEvaluationOperationArgs]{
+			JobRow: &rivertype.JobRow{Queue: tc.queue, Tags: tc.tags},
+			Args:   service.MatchingEvaluationOperationArgs{RecoveryVersion: tc.recovery},
+		}
+		if got := (&MatchingEvaluationWorker{}).Timeout(job); got != tc.want {
+			t.Fatalf("wake %+v timeout=%s", tc, got)
+		}
+	}
+}
+
 type matchingWorkerTestRepository struct {
 	operation                *persistence.Operation
 	outcome                  persistence.MatchingDeliveryClaimOutcome

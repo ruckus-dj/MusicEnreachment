@@ -10,7 +10,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-type fallbackConverter func(ProviderMatchingSnapshot, string, []FrozenTrackAssignment) (FrozenMaterialization, error)
+type fallbackConverter func(ProviderMatchingSnapshot, string, []FrozenTrackAssignment, fallbackEntities) (FrozenMaterialization, error)
 
 type fallbackMaterializationPass struct {
 	convert fallbackConverter
@@ -32,10 +32,8 @@ func newFallbackMaterializationPass(convert fallbackConverter) *fallbackMaterial
 // The pass borrows immutable stage inputs. Artist and single-stage reads use
 // the same converter without retaining any results.
 func (pass *fallbackMaterializationPass) forStage(snapshot ProviderMatchingSnapshot) func(int) (FrozenMaterialization, error) {
-	convert := acceptedProjectionToMaterialization
 	var entities fallbackEntities
 	if pass != nil {
-		convert = pass.convert
 		entities = indexFallbackEntities(snapshot.ProjectionEntities)
 	}
 	return func(i int) (FrozenMaterialization, error) {
@@ -52,8 +50,11 @@ func (pass *fallbackMaterializationPass) forStage(snapshot ProviderMatchingSnaps
 				RecordingKey: track.RecordingProviderKey, Medium: track.Medium, Position: track.Position,
 			})
 		}
-		value, err := convert(snapshot, release.ProviderKey, assignments)
-		if err != nil || pass == nil {
+		if pass == nil {
+			return acceptedProjectionToMaterialization(snapshot, release.ProviderKey, assignments)
+		}
+		value, err := pass.convert(snapshot, release.ProviderKey, assignments, entities)
+		if err != nil {
 			return value, err
 		}
 		pass.last[release.ProviderKey] = fallbackMaterialization{
@@ -79,6 +80,14 @@ func fallbackFold(key string) string {
 }
 
 type fallbackEntities map[[2]string]*MatchingProjectionEntity
+
+func (index fallbackEntities) lookup(rows []MatchingProjectionEntity, kind, key string) *MatchingProjectionEntity {
+	if index == nil {
+		entity, _ := findProjectionEntity(rows, kind, key)
+		return entity
+	}
+	return index[[2]string{kind, fallbackFold(key)}]
+}
 
 func indexFallbackEntities(rows []MatchingProjectionEntity) fallbackEntities {
 	index := make(fallbackEntities, len(rows))

@@ -421,6 +421,7 @@ type currentMatchingPublication struct {
 	reviewOnly      bool
 	outcome         string
 	recordingUse    []currentMatchingRecordingUse
+	tail            *fallbackPublishTail
 }
 
 type currentMatchingRecordingUse struct {
@@ -463,9 +464,11 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 			return err
 		}
 	}
+	publication.tail.enter("persist")
 	if err := repository.storeCurrentMatchingResult(ctx, tx, operation.ID, admitted, publication); err != nil {
 		return err
 	}
+	publication.tail.enter("settle")
 	return settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, claim.ExecutionEpoch, "succeeded")
 }
 
@@ -475,6 +478,7 @@ func (repository *SetupManagerRepository) storeCurrentMatchingResult(ctx context
 	if err := persistCurrentMatchingResult(ctx, tx, runID, revision, publication); err != nil {
 		return err
 	}
+	publication.tail.enter("catalog")
 	if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`,
 		publication.order, groupID).Exec(ctx); err != nil {
 		return fmt.Errorf("publish current matching calculation: update committed order: %w", err)
@@ -513,6 +517,7 @@ func (repository *SetupManagerRepository) storeCurrentMatchingResult(ctx context
 	} else if err := recordScanPipelineMatchingReview(ctx, tx, runID, groupID); err != nil {
 		return err
 	}
+	publication.tail.enter("recording_use")
 	for _, use := range publication.recordingUse {
 		if err := recordCurrentMatchingRecordingUse(ctx, tx, runID, publication.live.Projection.Source, use); err != nil {
 			return err

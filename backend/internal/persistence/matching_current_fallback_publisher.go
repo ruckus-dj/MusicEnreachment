@@ -82,7 +82,8 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		return false, err
 	}
 	changed := false
-	err = runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
+	var tail fallbackPublishTail
+	err = runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) (txErr error) {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current fallback calculation: lock output gate: %w", err)
 		}
@@ -90,6 +91,10 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 			return err
 		}
 		live, inputErr := readCurrentFallbackCalculationForCommitTx(ctx, tx, runID, start)
+		if inputErr == nil {
+			tail.enter("ownership")
+			defer func() { tail.closeTx(txErr) }()
+		}
 		var missing CurrentFallbackInputMissing
 		inputUnavailable := errors.As(inputErr, &missing) || errors.Is(inputErr, ErrMatchingCanonicalGraphUnavailable) ||
 			errors.Is(inputErr, ErrMatchingRecordingCardsUnavailable) ||
@@ -118,6 +123,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		if inputUnavailable {
 			return fmt.Errorf("%w: %w", ErrCurrentFallbackCalculationInputsChanged, inputErr)
 		}
+		tail.enter("witness")
 		if !currentFallbackWitnessMatches(live, result.Witness) {
 			return ErrCurrentFallbackCalculationInputsChanged
 		}
@@ -147,6 +153,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 			if result.RecheckKey == nil || !decision.valid() || !decision.matchesEvidence(result.Evidence) {
 				return errors.New("invalid fallback score decision")
 			}
+			tail.enter("recheck_key")
 			key, err := result.RecheckKey(ctx, live)
 			if err != nil {
 				return err
@@ -156,18 +163,22 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 			}
 			publication.artistScoreKey, publication.artistResumed = decision.Key, start.Pending != nil
 		}
+		tail.enter("prepare_use")
 		for _, stage := range live.Stages {
 			publication.recordingUse = append(publication.recordingUse, currentMatchingRecordingUse{
 				phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index,
 				ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
 			})
 		}
+		publication.tail = &tail
+		tail.enter("admission")
 		if err := repository.commitCurrentMatchingResult(ctx, tx, attempt, operation, delivery.JobID, claim, publication); err != nil {
 			return err
 		}
 		changed = true
 		return nil
 	})
+	tail.log(ctx, changed && err == nil, err)
 	return changed && err == nil, err
 }
 

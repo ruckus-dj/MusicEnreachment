@@ -209,16 +209,24 @@ func (repository *SetupManagerRepository) createCurrentFallbackDependency(ctx co
 	return err
 }
 
+// Keep the exact operation_id payload used by the delivery fences. This tag
+// is local scheduling metadata, never evidence of ownership or readiness.
+func currentFallbackWakeOpts() *river.InsertOpts {
+	return &river.InsertOpts{Queue: MatchingLocalQueue, Tags: []string{MatchingAcquisitionCurrentFallbackWait}}
+}
+
 func parkCurrentFallbackDelivery(runID uuid.UUID, now time.Time) currentArtistTransition {
 	return parkCurrentFallbackUntil(runID, now.Add(5*time.Second))
 }
 
 func parkCurrentFallbackUntil(runID uuid.UUID, deadline time.Time) currentArtistTransition {
+	opts := currentFallbackWakeOpts()
+	opts.ScheduledAt = deadline
 	// Provider settlements may expedite this bounded recheck. The scheduled
 	// wake also covers a missed settlement or an independent card writer.
 	return currentArtistTransition{
 		state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},
-		opts: &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: deadline},
+		opts: opts,
 	}
 }
 
@@ -662,7 +670,7 @@ func retryCurrentFallbackDelivery(ctx context.Context, tx bun.Tx, client RiverIn
 		if err := appendCurrentFallbackPhase(ctx, tx, op.ID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil); err != nil {
 			return err
 		}
-		return enqueueCurrentArtistDelivery(ctx, tx, client, op, MatchingEvaluationWakeArgs{OperationID: op.ID}, nil,
+		return enqueueCurrentArtistDelivery(ctx, tx, client, op, MatchingEvaluationWakeArgs{OperationID: op.ID}, currentFallbackWakeOpts(),
 			"waiting_provider", "waiting_provider", now)
 	}
 	// Failed prerequisites are immutable history in this run. A retry from

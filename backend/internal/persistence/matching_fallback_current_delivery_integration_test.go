@@ -545,7 +545,8 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 				WHERE d.run_id=? AND d.operation_attempt=1 AND d.consumed_at IS NULL
 					AND (NOT ? OR j.state='scheduled')
 				HAVING count(*)=1 AND bool_and(r.state='waiting_provider' AND r.current_river_job_id=j.id
-					AND op.river_job_id=j.id AND j.state='scheduled' AND j.scheduled_at=? AND j.id<>?)`,
+					AND op.river_job_id=j.id AND j.state='scheduled' AND j.scheduled_at=? AND j.id<>?
+					AND 'fallback_current_wait'=ANY(j.tags))`,
 				f.runID, race, deadline, jobID).Scan(ctx, &timer); err != nil {
 				t.Fatalf("expected one timer at %v: %v", deadline, err)
 			}
@@ -560,8 +561,9 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			}
 		}
 		var competing int64
-		if err := f.db.NewRaw(`SELECT max(river_job_id) FROM matching_delivery WHERE run_id=? AND operation_attempt=1
-			AND consumed_at IS NULL AND river_job_id<>? HAVING count(*)=1`, f.runID, timer).Scan(ctx, &competing); err != nil {
+		if err := f.db.NewRaw(`SELECT max(d.river_job_id) FROM matching_delivery d LEFT JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.run_id=? AND d.operation_attempt=1 AND d.consumed_at IS NULL AND d.river_job_id<>?
+			HAVING count(*)=1 AND bool_and('fallback_current_wait'=ANY(j.tags))`, f.runID, timer).Scan(ctx, &competing); err != nil {
 			t.Fatal(err)
 		}
 		timeout := park(competing)
@@ -2118,8 +2120,10 @@ func TestCurrentFallbackRecoveryDistinguishesMissingAndTerminal(t *testing.T) {
 	if err != nil || retry == nil || retry.Attempt != interrupted.Attempt+1 || retry.RiverJobID == nil || retry.Stage != "waiting_provider" {
 		t.Fatalf("explicit retry did not dispatch a wake: %+v %v", retry, err)
 	}
-	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *retry.RiverJobID); err != nil {
-		t.Fatal(err)
+	var retryTagged bool
+	if err := f.db.NewRaw(`DELETE FROM river_job WHERE id=? RETURNING 'fallback_current_wait'=ANY(tags)`,
+		*retry.RiverJobID).Scan(ctx, &retryTagged); err != nil || !retryTagged {
+		t.Fatalf("explicit retry wake tag=%t err=%v", retryTagged, err)
 	}
 	recoverJob(*retry.RiverJobID)
 	var replacement int64
@@ -2127,7 +2131,8 @@ func TestCurrentFallbackRecoveryDistinguishesMissingAndTerminal(t *testing.T) {
 		JOIN matching_acquisition a ON a.run_id=d.run_id JOIN river_job j ON j.id=d.river_job_id
 		JOIN matching_run r ON r.id=d.run_id AND r.current_river_job_id=d.river_job_id
 		WHERE d.run_id=? AND d.consumed_at IS NULL AND a.current_phase=? AND r.state='waiting_provider'
-		AND j.kind='matching_evaluation_v1'`, f.runID, persistence.MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &replacement); err != nil {
+		AND j.kind='matching_evaluation_v1' AND 'fallback_current_wait'=ANY(j.tags)`,
+		f.runID, persistence.MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &replacement); err != nil {
 		t.Fatalf("missing dispatcher wake was not replaced: %v", err)
 	}
 	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, replacement); err != nil {
@@ -2164,6 +2169,10 @@ func TestCurrentFallbackAdmissionReplaysWithOneRegisteredDelivery(t *testing.T) 
 	provider := currentFallbackProviderFixture{sourceID: f.sourceID, identity: f.identity, providerID: admission.Source.ProviderID}
 	acquisition := service.NewMatchingAcquisitionService(f.repository, provider, client)
 	wake := currentFallbackRunningJob(t, f)
+	var tagged bool
+	if err := f.db.NewRaw(`SELECT 'fallback_current_wait'=ANY(tags) FROM river_job WHERE id=?`, wake).Scan(ctx, &tagged); err != nil || !tagged {
+		t.Fatalf("initial fallback wake tag=%t err=%v", tagged, err)
+	}
 	if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wake, 1); err != nil || !handled || !changed {
 		t.Fatalf("initial no-query wake did not dispatch: handled=%v changed=%v err=%v", handled, changed, err)
 	}

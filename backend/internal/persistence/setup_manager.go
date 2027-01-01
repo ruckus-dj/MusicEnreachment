@@ -1353,7 +1353,7 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 	// (current artist calculation) or checks header dependencies under the run
 	// lock (release headers). A job already running needs a queued successor;
 	// a scheduled deadline is not a substitute for one.
-	var queued bool
+	var queued, fallback bool
 	err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM matching_run run
 			JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
@@ -1365,14 +1365,19 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 					OR (acquisition.current_phase='artist_release_headers' AND run.state IN ('queued','running','waiting_provider')))
 				AND candidate.kind='matching_evaluation_v1' AND candidate.state IN ('available','pending')
 				AND candidate.queue=? AND candidate.args=jsonb_build_object('operation_id',current.id::text)
-			)`, parent.RunID, MatchingLocalQueue).Scan(ctx, &queued)
+			), EXISTS (SELECT 1 FROM matching_acquisition WHERE run_id=? AND current_phase=?)`,
+		parent.RunID, MatchingLocalQueue, parent.RunID, MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &queued, &fallback)
 	if err != nil {
 		return fmt.Errorf("coalesce matching dependency wake: %w", err)
 	}
 	if queued {
 		return nil
 	}
-	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: parent.OperationID}, nil)
+	var opts *river.InsertOpts
+	if fallback {
+		opts = currentFallbackWakeOpts()
+	}
+	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: parent.OperationID}, opts)
 	if err != nil {
 		return fmt.Errorf("enqueue matching dependency wake: %w", err)
 	}

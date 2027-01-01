@@ -86,6 +86,13 @@ type FrozenTrackAssignment struct {
 var errInvalidFrozenMaterialization = errors.New("invalid frozen matching materialization")
 
 func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, selectedReleaseKey string, assignments []FrozenTrackAssignment) (FrozenMaterialization, error) {
+	return materializeAcceptedProjection(snapshot, selectedReleaseKey, assignments, nil)
+}
+
+func materializeAcceptedProjection(snapshot ProviderMatchingSnapshot, selectedReleaseKey string, assignments []FrozenTrackAssignment, entities fallbackEntities) (FrozenMaterialization, error) {
+	enrich := func(credit *FrozenArtistCredit) {
+		applyFrozenArtistName(entities.lookup(snapshot.ProjectionEntities, "artist", credit.ArtistProviderKey), credit)
+	}
 	var selected *catalogdb.MatchingRelease
 	for index := range snapshot.Releases {
 		if strings.EqualFold(snapshot.Releases[index].ProviderKey, selectedReleaseKey) {
@@ -141,7 +148,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		}
 	}
 	for index := range result.Release.Credits {
-		applyFrozenArtistName(snapshot.ProjectionEntities, &result.Release.Credits[index])
+		enrich(&result.Release.Credits[index])
 	}
 
 	trackByCoordinate := make(map[string]catalogdb.MatchingReleaseTrack, len(selected.Tracks))
@@ -180,7 +187,12 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 				continue
 			}
 		}
-		trackFields, err := decodeFrozenObject(findProjectionFields(snapshot.ProjectionEntities, "recording", assignment.RecordingKey))
+		recordingEntity := entities.lookup(snapshot.ProjectionEntities, "recording", assignment.RecordingKey)
+		var raw json.RawMessage
+		if recordingEntity != nil {
+			raw = recordingEntity.Fields
+		}
+		trackFields, err := decodeFrozenObject(raw)
 		if err != nil {
 			return FrozenMaterialization{}, fmt.Errorf("%w: decode recording fields: %v", errInvalidFrozenMaterialization, err)
 		}
@@ -188,7 +200,6 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 			normalized = indexFrozenTracks(releaseFields["normalized_tracks"])
 		}
 		normalizedTrack, normalizedPresent := normalized.lookup(track.Medium, track.Position, assignment.RecordingKey)
-		recordingEntity, _ := findProjectionEntity(snapshot.ProjectionEntities, "recording", assignment.RecordingKey)
 		storedRecording := recordingEntity != nil && storedRecordingMarker(recordingEntity.FieldEvidence)
 		if !storedRecording {
 			// Only a separately observed recording projection may supply shared
@@ -238,7 +249,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 					source := *recordingCreditSource
 					recordingCredits[index].Source = &source
 				}
-				applyFrozenArtistName(snapshot.ProjectionEntities, &recordingCredits[index])
+				enrich(&recordingCredits[index])
 			}
 		}
 
@@ -274,7 +285,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 				source := *creditSource
 				credits[index].Source = &source
 			}
-			applyFrozenArtistName(snapshot.ProjectionEntities, &credits[index])
+			enrich(&credits[index])
 		}
 		var trackLengthMS *int64
 		if matchingPositionFieldEvidence(selected.FieldEvidence, "normalized_tracks", track.Authority, track.FetchOrder) {
@@ -353,25 +364,17 @@ func findProjectionEntity(entities []MatchingProjectionEntity, kind, key string)
 	}
 	return found, found != nil
 }
-func findProjectionFields(entities []MatchingProjectionEntity, kind, key string) json.RawMessage {
-	entity, _ := findProjectionEntity(entities, kind, key)
-	if entity == nil {
-		return nil
-	}
-	return entity.Fields
-}
 func decodeEvidence(raw json.RawMessage) map[string]catalogdb.FieldEvidence {
 	var evidence map[string]catalogdb.FieldEvidence
 	_ = json.Unmarshal(raw, &evidence)
 	return evidence
 }
 
-func applyFrozenArtistName(entities []MatchingProjectionEntity, credit *FrozenArtistCredit) {
+func applyFrozenArtistName(entity *MatchingProjectionEntity, credit *FrozenArtistCredit) {
 	if strings.TrimSpace(credit.ArtistName) == "" {
 		credit.ArtistName = credit.Name
 	}
-	entity, ok := findProjectionEntity(entities, "artist", credit.ArtistProviderKey)
-	if !ok || entity == nil || !entity.Complete {
+	if entity == nil || !entity.Complete {
 		return
 	}
 	fields, _ := decodeFrozenObject(entity.Fields)

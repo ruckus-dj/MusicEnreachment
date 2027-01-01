@@ -8,6 +8,55 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 )
 
+// Partition the time after the locked reread returns, including rollback
+// on failure. Emit only after the transaction releases its locks.
+type fallbackPublishTail struct {
+	start, since time.Time
+	step, failed string
+	elapsed      []slog.Attr
+}
+
+func (o *fallbackPublishTail) enter(step string) {
+	if o == nil {
+		return
+	}
+	now := time.Now()
+	if o.start.IsZero() {
+		o.start = now
+	} else {
+		o.elapsed = append(o.elapsed, slog.Int64(o.step+"_us", now.Sub(o.since).Microseconds()))
+	}
+	o.since, o.step = now, step
+}
+
+func (o *fallbackPublishTail) closeTx(err error) {
+	if o.start.IsZero() {
+		return
+	}
+	if err != nil {
+		o.failed = o.step
+	}
+	o.enter("tx_finish")
+}
+
+func (o *fallbackPublishTail) log(ctx context.Context, changed bool, err error) {
+	if o.start.IsZero() {
+		return
+	}
+	o.enter("")
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok {
+		return
+	}
+	if err != nil && o.failed == "" {
+		o.failed = "tx_finish"
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "matching fallback publish tail", append(o.elapsed,
+		slog.String("diagnostic_ref", stamp.Reference()), slog.Bool("changed", changed),
+		slog.Bool("context_done", ctx.Err() != nil), slog.String("failed_step", o.failed),
+		slog.Int64("tail_us", o.since.Sub(o.start).Microseconds()))...)
+}
+
 // Durations partition one multi-stage read, including the unfinished step.
 // Counts include repeated projections. Sizes refer to canonical fields, not wire bytes.
 type fallbackPassObservation struct {

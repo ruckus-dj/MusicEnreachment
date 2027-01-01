@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -19,6 +20,11 @@ type CurrentFallbackCalculationWorker struct {
 
 func NewCurrentFallbackCalculationWorker(acquisition *service.MatchingAcquisitionService, publisher service.CurrentFallbackPublisher, operations *service.Operations) *CurrentFallbackCalculationWorker {
 	return &CurrentFallbackCalculationWorker{acquisition: acquisition, publisher: publisher, operations: operations}
+}
+
+// One attempt covers both independent graph reads, scoring and settlement.
+func (*CurrentFallbackCalculationWorker) Timeout(*river.Job[persistence.CurrentFallbackCalculationJobArgs]) time.Duration {
+	return 2 * time.Minute
 }
 
 func (worker *CurrentFallbackCalculationWorker) Work(ctx context.Context, job *river.Job[persistence.CurrentFallbackCalculationJobArgs]) error {

@@ -80,6 +80,17 @@ func canonicalMatchingDirectFields(kind, name string, fieldsJSON, evidenceJSON [
 	if err := json.Unmarshal(evidenceJSON, &evidence); err != nil {
 		return nil, false, fmt.Errorf("decode canonical field evidence: %w", err)
 	}
+	return filterCanonicalFields(kind, name, fields, evidence, complete)
+}
+
+// Only for RawMessage values from a successfully decoded JSON object. The
+// decoder already checked the complete value and removed surrounding space.
+func decodedMatchingArray(value json.RawMessage) bool {
+	return len(value) != 0 && value[0] == '['
+}
+
+// Takes ownership of decoded fields. Only direct values survive in the map.
+func filterCanonicalFields(kind, name string, fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence, complete bool) (json.RawMessage, bool, error) {
 	direct := func(field string) bool {
 		item := evidence[field]
 		return item.Authority == 3 && item.FetchOrder > 0
@@ -101,7 +112,7 @@ func canonicalMatchingDirectFields(kind, name string, fieldsJSON, evidenceJSON [
 		track := evidence["__tracks"]
 		if !complete || !direct("__tracks") || !direct("media") || !direct("normalized_tracks") ||
 			track.FetchOrder != evidence["media"].FetchOrder || track.FetchOrder != evidence["normalized_tracks"].FetchOrder ||
-			!providerJSONArray(fields["media"]) || !providerJSONArray(fields["normalized_tracks"]) {
+			!decodedMatchingArray(fields["media"]) || !decodedMatchingArray(fields["normalized_tracks"]) {
 			return nil, false, nil
 		}
 	}

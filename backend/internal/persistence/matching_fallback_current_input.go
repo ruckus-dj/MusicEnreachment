@@ -266,7 +266,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if err != nil {
 			return input, err
 		}
-		pass = newFallbackMaterializationPass(acceptedProjectionToMaterialization)
+		pass = newFallbackMaterializationPass(materializeAcceptedProjection)
 	}
 	for i := firstStage; i <= lastStage; i++ {
 		observation.next(fallbackFacts)
@@ -535,21 +535,12 @@ func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source P
 	present := make(map[string]bool, len(releases))
 	for i := range releases {
 		release := &releases[i]
-		if !release.Complete || !canonicalMatchingReleaseComplete(*release) {
-			continue
-		}
-		evidence, err := json.Marshal(release.FieldEvidence)
-		if err != nil {
-			return nil, nil, fmt.Errorf("encode current fallback release evidence: %w", err)
-		}
-		fields, usable, err := canonicalMatchingDirectFields("release", release.Name, release.Fields, evidence, release.Complete)
+		usable, err := canonicalizeFallbackRelease(release)
 		if err != nil {
 			return nil, nil, err
 		}
 		if usable {
 			present[release.ProviderKey] = true
-			release.Fields = fields
-			canonicalMatchingReleaseCredits(release)
 		}
 	}
 	var missing []string
@@ -559,4 +550,23 @@ func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source P
 		}
 	}
 	return releases, missing, nil
+}
+
+// Decode the large release object once for completeness, authority filtering
+// and credit projection. The evidence was already decoded from this SQL row.
+func canonicalizeFallbackRelease(release *catalogdb.MatchingRelease) (bool, error) {
+	if !release.Complete {
+		return false, nil
+	}
+	fields, ok := matchingRawObject(release.Fields)
+	if !ok || !completeMatchingReleaseFields(*release, fields) {
+		return false, nil
+	}
+	encoded, usable, err := filterCanonicalFields("release", release.Name, fields, release.FieldEvidence, release.Complete)
+	if err != nil || !usable {
+		return false, err
+	}
+	release.Fields = encoded
+	applyCanonicalReleaseCredits(release, fields["artist-credit"])
+	return true, nil
 }

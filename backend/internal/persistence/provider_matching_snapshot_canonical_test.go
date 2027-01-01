@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,6 +36,59 @@ func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 		if canonicalMatchingReleaseComplete(sparse) {
 			t.Fatalf("sparse graph accepted: %s", fields)
 		}
+	}
+}
+
+func TestFallbackReleaseProjectionEquivalence(t *testing.T) {
+	base := matchingReleaseWithEmbeddedRecording()
+	base.Fields = json.RawMessage(strings.Replace(string(base.Fields), `"artist-credit":[],"normalized_artist_credits":[]`,
+		`"title":"Release","score":99,"artist-credit": [ {"name":"Alias"} ],"normalized_artist_credits":[{}]`, 1))
+	base.Credits = []catalogdb.MatchingReleaseCredit{{Name: "untrusted"}}
+	for _, mode := range []string{"direct", "discard credit", "stale tracks", "sparse", "duplicate coordinate"} {
+		t.Run(mode, func(t *testing.T) {
+			got := base
+			got.Credits = slices.Clone(base.Credits)
+			got.FieldEvidence = map[string]catalogdb.FieldEvidence{}
+			for _, key := range []string{"name", "title", "score", "artist-credit", "__tracks", "media", "normalized_tracks"} {
+				got.FieldEvidence[key] = catalogdb.FieldEvidence{Authority: 3, FetchOrder: 1}
+			}
+			switch mode {
+			case "discard credit":
+				delete(got.FieldEvidence, "artist-credit")
+			case "stale tracks":
+				got.FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3, FetchOrder: 2}
+			case "sparse":
+				got.Fields = json.RawMessage(strings.Replace(string(base.Fields), `"media":[{}]`, `"media":null`, 1))
+			case "duplicate coordinate":
+				got.Fields = json.RawMessage(strings.Replace(string(base.Fields), `"normalized_tracks":[`, `"normalized_tracks":[{},`, 1))
+			}
+			// Baseline used independent decodes for the three operations.
+			want := got
+			want.Credits = slices.Clone(got.Credits)
+			ready := canonicalMatchingReleaseComplete(want)
+			if ready {
+				evidence, err := json.Marshal(want.FieldEvidence)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields, usable, err := canonicalMatchingDirectFields("release", want.Name, want.Fields, evidence, want.Complete)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ready = usable
+				if ready {
+					want.Fields = fields
+					canonicalMatchingReleaseCredits(&want)
+				}
+			}
+			usable, err := canonicalizeFallbackRelease(&got)
+			if err != nil || usable != ready || usable != (mode == "direct" || mode == "discard credit") || !reflect.DeepEqual(got, want) {
+				t.Fatalf("canonical release differs: usable=%t want=%t err=%v", usable, ready, err)
+			}
+			if mode == "direct" && got.Credits[0].Name != "Alias" || mode == "discard credit" && got.Credits[0].Name != "" {
+				t.Fatalf("unexpected credit %q", got.Credits[0].Name)
+			}
+		})
 	}
 }
 

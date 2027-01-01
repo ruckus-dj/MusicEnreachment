@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,6 +47,12 @@ func (worker *MatchingEvaluationWorker) WithAcquisition(acquisition *service.Mat
 func (*MatchingEvaluationWorker) Timeout(job *river.Job[service.MatchingEvaluationOperationArgs]) time.Duration {
 	if job != nil && (job.Args.RecoveryVersion != 0 || job.JobRow != nil && job.Queue == persistence.MusicBrainzFetchQueue) {
 		return 30 * time.Minute
+	}
+	// A local wake crossing the acquisition cutoff can need a third graph
+	// read. The tag selects only the budget. Work still claims the live route.
+	if job != nil && job.JobRow != nil && job.Queue == persistence.MatchingLocalQueue &&
+		slices.Contains(job.Tags, persistence.MatchingAcquisitionCurrentFallbackWait) {
+		return 3 * time.Minute
 	}
 	return 0
 }

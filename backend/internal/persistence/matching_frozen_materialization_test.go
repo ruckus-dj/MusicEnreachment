@@ -22,10 +22,10 @@ func TestFrozenCreditDistinguishesArtistNameFromCredit(t *testing.T) {
 	if credits[0].ArtistName != "Artist name" || credits[0].Name != "Edition alias" || credits[0].JoinPhrase != " & " {
 		t.Fatalf("contextual credit = %+v", credits[0])
 	}
-	applyFrozenArtistName([]MatchingProjectionEntity{{
+	applyFrozenArtistName(&MatchingProjectionEntity{
 		Kind: "artist", ProviderKey: "artist-a", Name: "Direct card", Complete: true,
 		Fields: json.RawMessage(`{}`), FieldEvidence: json.RawMessage(`{"name":{"authority":3,"fetch_order":1}}`),
-	}}, &credits[0])
+	}, &credits[0])
 	if credits[0].ArtistName != "Direct card" || credits[0].Name != "Edition alias" {
 		t.Fatalf("direct card must not change credited label: %+v", credits[0])
 	}
@@ -79,9 +79,9 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 
 	t.Run("fallback stage reuse", func(t *testing.T) {
 		calls := 0
-		counted := func(s ProviderMatchingSnapshot, key string, assignments []FrozenTrackAssignment) (FrozenMaterialization, error) {
+		counted := func(s ProviderMatchingSnapshot, key string, assignments []FrozenTrackAssignment, entities fallbackEntities) (FrozenMaterialization, error) {
 			calls++
-			return acceptedProjectionToMaterialization(s, key, assignments)
+			return materializeAcceptedProjection(s, key, assignments, entities)
 		}
 		pass := newFallbackMaterializationPass(counted)
 		first, err := pass.forStage(snapshot)(0)
@@ -120,7 +120,7 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 		if err != nil || calls != 3 || m.Release.Credits[0].ArtistName != updated.ProjectionEntities[1].Name {
 			t.Fatalf("fresh pass ignored artist update: calls=%d err=%v", calls, err)
 		}
-		for _, change := range []string{"revision", "configuration", "evidence", "recording", "artist", "missing", "ambiguous", "duplicate", "malformed"} {
+		for _, change := range []string{"revision", "configuration", "evidence", "recording", "artist", "missing", "ambiguous", "ambiguous recording", "duplicate", "malformed"} {
 			t.Run(change, func(t *testing.T) {
 				s := narrow
 				s.Releases = slices.Clone(narrow.Releases)
@@ -142,6 +142,10 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 				case "ambiguous":
 					duplicate := s.ProjectionEntities[1]
 					duplicate.ProviderKey = "ARTIST-A"
+					s.ProjectionEntities = append(s.ProjectionEntities, duplicate)
+				case "ambiguous recording":
+					duplicate := s.ProjectionEntities[0]
+					duplicate.ProviderKey = strings.ToUpper(duplicate.ProviderKey)
 					s.ProjectionEntities = append(s.ProjectionEntities, duplicate)
 				case "duplicate":
 					s.Releases = append(s.Releases, selected)

@@ -306,14 +306,16 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		sourceID := admission.Source.ID
 		configuration := admission.Source.ConfigurationIdentity
 		var opts *river.InsertOpts
+		parentOpts := currentFallbackWakeOpts()
 		if admission.ScheduledSearchID != uuid.Nil {
 			if err := claimScheduledMusicBrainzTx(ctx, tx, admission.GroupID, admission.RequestGeneration,
 				admission.ScheduledSearchID, admission.Parent.ID, sourceID, configuration); err != nil {
 				return err
 			}
 			opts = &river.InsertOpts{Priority: 4}
+			parentOpts.Priority = opts.Priority
 		}
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, opts); err != nil {
+		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, parentOpts); err != nil {
 			return err
 		}
 		if provider != nil {

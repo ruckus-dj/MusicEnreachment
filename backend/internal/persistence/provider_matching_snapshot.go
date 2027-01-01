@@ -193,11 +193,15 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 
 func canonicalMatchingReleaseComplete(release catalogdb.MatchingRelease) bool {
 	fields, ok := matchingRawObject(release.Fields)
-	if !ok || release.Name == "" {
+	return ok && completeMatchingReleaseFields(release, fields)
+}
+
+func completeMatchingReleaseFields(release catalogdb.MatchingRelease, fields map[string]json.RawMessage) bool {
+	if release.Name == "" {
 		return false
 	}
 	for _, field := range []string{"artist-credit", "normalized_artist_credits", "media", "normalized_tracks"} {
-		if !providerJSONArray(fields[field]) {
+		if !decodedMatchingArray(fields[field]) {
 			return false
 		}
 	}
@@ -271,8 +275,12 @@ func canonicalEmbeddedCreditNames(raw json.RawMessage) ([]string, bool) {
 
 func canonicalMatchingReleaseCredits(release *catalogdb.MatchingRelease) {
 	fields, _ := matchingRawObject(release.Fields)
+	applyCanonicalReleaseCredits(release, fields["artist-credit"])
+}
+
+func applyCanonicalReleaseCredits(release *catalogdb.MatchingRelease, raw json.RawMessage) {
 	var credits []json.RawMessage
-	_ = json.Unmarshal(fields["artist-credit"], &credits)
+	_ = json.Unmarshal(raw, &credits)
 	for i := range release.Credits {
 		credit := &release.Credits[i]
 		credit.Name = ""

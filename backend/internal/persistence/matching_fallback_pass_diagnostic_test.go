@@ -1,13 +1,36 @@
 package persistence
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
+
+func TestFallbackPublishTail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tail fallbackPublishTail
+		tail.enter("ownership")
+		time.Sleep(time.Millisecond)
+		tail.enter("recheck_key")
+		time.Sleep(2 * time.Millisecond)
+		tail.closeTx(context.DeadlineExceeded)
+		time.Sleep(3 * time.Millisecond)
+		tail.log(t.Context(), false, context.DeadlineExceeded)
+		if tail.failed != "recheck_key" || tail.since.Sub(tail.start) != 6*time.Millisecond || len(tail.elapsed) != 3 {
+			t.Fatalf("unexpected cancellation timing %+v", tail)
+		}
+		for i, field := range []string{"ownership_us", "recheck_key_us", "tx_finish_us"} {
+			if attr := tail.elapsed[i]; attr.Key != field || attr.Value.Int64() != int64(i+1)*1000 {
+				t.Fatalf("phase %s got %v", field, attr)
+			}
+		}
+	})
+}
 
 func TestFallbackPassObservation(t *testing.T) {
 	release := matchingReleaseWithEmbeddedRecording()
