@@ -50,8 +50,14 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		return delivery
 	}
 	missing := uuid.NewString()
-	calls, lookups := 0, 0
+	const page = `{"count":1,"offset":0,"created":"2020-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist"}]}`
+	calls, lookups, pages := 0, 0, 0
 	transport := lyricsTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/ws/2/artist/" && req.URL.Query().Get("query") == "prefix" {
+			pages++
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(page)), Request: req}, nil
+		}
 		if req.URL.Path == "/ws/2/release/"+missing {
 			lookups++
 			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header),
@@ -77,8 +83,12 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		return err
 	}
 	root := claim(first)
+	cache := NewProviderCacheRepository(db)
 	exec(`UPDATE catalog_search_schedule SET first_seen_at=clock_timestamp()-interval '10 years',
 		retry_after=clock_timestamp() WHERE delivery_id=?`, args.DeliveryID)
+	if _, err := cache.ReadPublishedSearch(bind(root, album), args, time.Now()); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("expired initial owner without a journal: %v", err)
+	}
 	if err := search(bind(root, album)); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
 		t.Fatalf("expired reservation: %v calls=%d", err, calls)
 	}
@@ -166,7 +176,6 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	}
 	delivery := bind(root, album)
 	miss(delivery, true)
-	cache := NewProviderCacheRepository(db)
 	snapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, endpoint, args.ConfigurationIdentity, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -261,23 +270,109 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := search(delivery); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || calls != 0 {
-		t.Fatalf("continuation after release miss: %v calls=%d", err, calls)
+	// A real sweep must leave the accepted prefix intact both before the
+	// first claim of a successor and between attempts of the same job.
+	lateClaim := func(id int64, attempt int) *rivertype.JobRow {
+		t.Helper()
+		exec(`UPDATE river_job SET scheduled_at=clock_timestamp()-interval '16 minutes',
+			state=CASE WHEN attempt=0 THEN state ELSE 'retryable' END WHERE id=?`, id)
+		exec(`UPDATE catalog_search_schedule SET retry_after=clock_timestamp()-interval '1 minute'
+			WHERE delivery_id=?`, args.DeliveryID)
+		source := AutomaticFallbackProviderSource{ID: args.SourceID, ProviderID: snapshot.Source.ProviderID,
+			Endpoint: endpoint, ConfigurationIdentity: args.ConfigurationIdentity}
+		if attempt == 0 && pages == 0 || calls == 2 {
+			// Exercise the actual scheduler on both sides of the fence. Roll
+			// back each replacement so the real successor can still run.
+			changes := []string{
+				`UPDATE river_job SET metadata=metadata || '{"cancel_attempted_at":"2020-01-01T00:00:00Z"}'::jsonb WHERE id=?`,
+				`DELETE FROM provider_musicbrainz_delivery WHERE obligation=(SELECT metadata->>'mb_scope' FROM river_job WHERE id=?) AND state='failed'`,
+			}
+			if calls == 2 {
+				// The final 401 must stand on its own without the earlier 404 or 200.
+				changes = []string{`DELETE FROM provider_musicbrainz_delivery
+					WHERE obligation=(SELECT metadata->>'mb_scope' FROM river_job WHERE id=?) AND status<>401`}
+			}
+			for _, change := range changes {
+				err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					if _, err := tx.ExecContext(ctx, change, id); err != nil {
+						return err
+					}
+					probe := ProviderCacheRepository{db: tx}
+					if err := probe.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, time.Now()); err != nil {
+						return err
+					}
+					var replaced bool
+					if err := tx.NewRaw(`SELECT delivery_id<>? AND mb_river_job_id<>? FROM catalog_search_schedule
+						WHERE release_id=? AND code='musicbrainz'`, args.DeliveryID, id, args.ReleaseID).Scan(ctx, &replaced); err != nil || replaced != (calls != 2) {
+						t.Fatalf("isolated sweep calls=%d replaced=%v: %v", calls, replaced, err)
+					}
+					return stop
+				})
+				if !errors.Is(err, stop) {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := cache.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		var kept bool
+		if err := db.NewRaw(`SELECT s.retry_after<=clock_timestamp() AND j.attempt=? AND s.last_success_at IS NULL
+			FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id
+			WHERE s.delivery_id=? AND j.id=?`, attempt, args.DeliveryID, id).Scan(ctx, &kept); err != nil || !kept {
+			t.Fatalf("sweep replaced or renewed job %d: %v", id, err)
+		}
+		row := claim(id)
+		if _, err := cache.ReadPublishedSearch(bind(row, album), args, time.Now()); err != nil {
+			t.Fatalf("recover job %d attempt %d: %v", id, row.Attempt, err)
+		}
+		if err := db.NewRaw(`SELECT retry_after=?::timestamptz+interval '15 minutes'
+			FROM catalog_search_schedule WHERE delivery_id=? AND mb_river_job_id=?`,
+			row.AttemptedAt, args.DeliveryID, id).Scan(ctx, &kept); err != nil || !kept {
+			t.Fatalf("recovered lease for job %d: %v", id, err)
+		}
+		return row
 	}
-	if err := db.NewRaw(`SELECT s.mb_river_job_id FROM catalog_search_schedule s JOIN river_job j
-		ON s.mb_river_job_id=(j.metadata->>'mb_successor')::bigint
-		WHERE j.id=? AND j.state='completed' AND s.delivery_id=?`, first, args.DeliveryID).Scan(ctx, &first); err != nil {
-		t.Fatal(err)
+	advance := func() {
+		t.Helper()
+		if err := db.NewRaw(`SELECT s.mb_river_job_id FROM catalog_search_schedule s JOIN river_job j
+			ON s.mb_river_job_id=(j.metadata->>'mb_successor')::bigint
+			WHERE j.id=? AND j.state='completed' AND s.delivery_id=?`, first, args.DeliveryID).Scan(ctx, &first); err != nil {
+			t.Fatal(err)
+		}
+		root = lateClaim(first, 0)
+		reject(delivery, false)
+		delivery = bind(root, album)
 	}
-	root = claim(first)
+	root = lateClaim(first, root.Attempt) // only the 404 survived NOWAIT
 	reject(delivery, false)
 	delivery = bind(root, album)
+	miss(delivery, true)
+	if _, err := provider.SearchArtists(delivery, "prefix", 0, 1); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || pages != 0 || calls != 0 {
+		t.Fatalf("continuation after release miss: %v pages=%d calls=%d", err, pages, calls)
+	}
+	advance()
 	miss(delivery, false)
 	if err := search(delivery); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
 		t.Fatalf("unhandled release miss: %v calls=%d", err, calls)
 	}
 	delivery = bind(root, album)
 	miss(delivery, true)
+	for i := range 2 {
+		if i != 0 {
+			advance()
+			miss(delivery, true)
+		}
+		got, err := provider.SearchArtists(delivery, "prefix", 0, 1)
+		if err != nil || string(got.Raw) != page || pages != 1 {
+			t.Fatalf("accepted prefix %d: %v pages=%d", i, err, pages)
+		}
+		if i == 0 {
+			if err := search(delivery); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || calls != 0 {
+				t.Fatalf("continuation after page: %v calls=%d", err, calls)
+			}
+		}
+	}
 	if err := search(delivery); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || calls != 1 {
 		t.Fatalf("first dispatch: %v calls=%d", err, calls)
 	}
@@ -317,8 +412,8 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	}
 	for i := range 2 {
 		if i != 0 {
-			successor = claim(next) // lost ACK after the negative result
-			reject(delivery, false) // same physical ID, superseded execution stamp
+			successor = lateClaim(next, successor.Attempt) // lost ACK after the negative result
+			reject(delivery, false)                        // same physical ID, superseded execution stamp
 		}
 		delivery = bind(successor, album)
 		miss(delivery, true)
@@ -339,7 +434,7 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	var intact bool
 	if err := db.NewRaw(`SELECT last_success_at IS NULL AND NOT EXISTS (
 			SELECT FROM provider_musicbrainz_delivery d JOIN river_job j ON d.obligation=j.metadata->>'mb_scope' WHERE j.id=?)
-		AND (SELECT count(*) FROM river_job WHERE args->>'delivery_id'=?::text)=3
+		AND (SELECT count(*) FROM river_job WHERE args->>'delivery_id'=?::text)=4
 		FROM catalog_search_schedule WHERE delivery_id=?`, next, args.DeliveryID, args.DeliveryID).Scan(ctx, &intact); err != nil || !intact {
 		t.Fatalf("terminal published delivery: intact=%v err=%v", intact, err)
 	}

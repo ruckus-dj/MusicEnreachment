@@ -99,18 +99,22 @@ const publishedSearchDue = publishedSearchEligible + `
 	AND GREATEST(COALESCE(s.last_success_at,s.first_seen_at),(s.edition_score_outcomes->>'wait:search')::timestamptz)
 		<= ?::timestamptz - COALESCE(policy.search_interval_hours,720)*interval '1 hour'`
 
-// River may retry a NOWAIT failure after the reservation expires. Keep only
-// this album's journal available to its live owner. A page may have been
-// accepted by a predecessor, so match the obligation, not the page's job ID.
-const publishedPageOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
+// Match Replay's two settled states, including saved refusals. The live
+// owner can be a successor that hasn't started or a snoozed job whose
+// attempt was refunded. Neither the attempt count nor the writer's job ID
+// identifies the logical obligation. Pending and reserved alone don't pin it.
+const publishedLiveOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
 	AND j.id=s.mb_river_job_id AND j.kind='published_search_v1' AND j.queue='` + MusicBrainzFetchQueue + `'
 	AND j.state IN ('available','scheduled','running','retryable')
 	AND j.args->>'delivery_id'=s.delivery_id::text AND j.args->>'release_id'=s.release_id::text
 	AND j.args->>'code'=s.code AND j.args->>'source_id'=s.source_id::text
 	AND j.args->>'configuration_identity'=s.configuration_identity
-	AND NOT jsonb_exists_any(j.metadata,ARRAY['cancel_attempted_at','mb_successor','mb_terminal'])
-	AND EXISTS (SELECT FROM provider_musicbrainz_delivery page
-		WHERE page.obligation=j.metadata->>'mb_scope' AND page.state='complete')`
+	AND NOT jsonb_exists_any(j.metadata,ARRAY['cancel_attempted_at','mb_successor','mb_terminal'])`
+
+const publishedSettledPage = `EXISTS (SELECT FROM provider_musicbrainz_delivery page
+		WHERE page.obligation=j.metadata->>'mb_scope' AND page.state IN ('complete','failed'))`
+
+const publishedPageOwner = publishedLiveOwner + " AND " + publishedSettledPage
 
 func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {
 	args := PublishedSearchArgs{Code: code, DeliveryID: uuid.New()}
@@ -120,7 +124,7 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 	if client == nil {
 		return errors.New("published search requires a River client")
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -161,7 +165,7 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 				pairs.event IS NOT NULL OR changes.due OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
 					AND d.release_id=s.release_id)))
 			AND (s.retry_after IS NULL OR s.retry_after<=?)
-			AND NOT EXISTS (SELECT FROM river_job j WHERE pairs.event IS NULL AND j.attempt>0
+			AND NOT EXISTS (SELECT FROM river_job j WHERE pairs.event IS NULL
 				AND s.source_id=? AND s.configuration_identity=?
 				AND `+publishedPageOwner+`)
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
@@ -180,6 +184,21 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		}
 		// An edition event has its own source. Preserve the scope of artist reviews.
 		pairs := args.EditionEvent != uuid.Nil
+		if code == "musicbrainz" && !pairs {
+			// finish locks the schedule before settling a request, but need
+			// not update that row. The selection snapshot may still have
+			// seen reserved. Read again after FOR UPDATE, before inserting.
+			var retained bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM catalog_search_schedule s
+				JOIN river_job j ON j.id=s.mb_river_job_id
+				WHERE s.release_id=? AND s.source_id=? AND s.configuration_identity=?
+				AND `+publishedPageOwner+`)`, args.ReleaseID, sourceID, identity).Scan(ctx, &retained); err != nil {
+				return err
+			}
+			if retained {
+				return nil
+			}
+		}
 		opts := args.InsertOpts()
 		insert, err := client.InsertTx(ctx, tx.Tx, args, &opts)
 		if err != nil {

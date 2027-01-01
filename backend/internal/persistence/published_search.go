@@ -35,7 +35,7 @@ func (repository *ProviderCacheRepository) ReadPublishedSearch(ctx context.Conte
 			return err
 		}
 		live := until.After(now)
-		retry = args.Code == "musicbrainz" && d != nil && d.job != nil && d.job.Attempt > 1 && d.job.AttemptedAt != nil &&
+		retry = args.Code == "musicbrainz" && d != nil && d.job != nil && d.job.Attempt > 0 && d.job.AttemptedAt != nil &&
 			until.Before(d.job.AttemptedAt.Add(15*time.Minute))
 		if !live && !retry {
 			return ErrIncomingMatchConflict
