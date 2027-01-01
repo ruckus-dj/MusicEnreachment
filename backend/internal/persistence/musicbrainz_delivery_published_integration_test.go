@@ -127,9 +127,17 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 	}
 	root := claim(first)
 	cache := NewProviderCacheRepository(db)
-	exec(`UPDATE catalog_search_schedule SET first_seen_at=clock_timestamp()-interval '10 years',
-		retry_after=clock_timestamp() WHERE delivery_id=?`, args.DeliveryID)
-	if _, err := cache.ReadPublishedSearch(bind(root, album), args, time.Now()); !errors.Is(err, ErrIncomingMatchConflict) {
+	// Use the stored instant for equality. The host clock can still lag
+	// PostgreSQL when the next statement starts, especially on Windows.
+	var expiredAt time.Time
+	var noJournal bool
+	if err := db.NewRaw(`UPDATE catalog_search_schedule SET first_seen_at=clock_timestamp()-interval '10 years',
+		retry_after=clock_timestamp() WHERE delivery_id=?
+		RETURNING retry_after, NOT EXISTS (SELECT FROM provider_musicbrainz_delivery WHERE job_id=?)`,
+		args.DeliveryID, first).Scan(ctx, &expiredAt, &noJournal); err != nil || !noJournal {
+		t.Fatalf("expected initial owner without a journal: %v", err)
+	}
+	if _, err := cache.ReadPublishedSearch(bind(root, album), args, expiredAt); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("expired initial owner without a journal: %v", err)
 	}
 	if err := search(bind(root, album)); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {

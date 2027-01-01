@@ -15,9 +15,9 @@ import (
 // Missing cards, a dirty target and a changed witness alone do not.
 var ErrCurrentFallbackScoreChanged = fmt.Errorf("fallback score projection changed: %w", ErrCurrentFallbackCalculationInputsChanged)
 
-// The generation row is already locked. A successful decision can outlive
-// its generation until the displaced wake retires it. Do not steal its key
-// or treat a failed or uncertain calculation as a recoverable decision.
+// The generation row is already locked. Observe the reservation and its
+// owner in one snapshot, without locking a predecessor that may be settling.
+// A live calculation permits waiting only, never reuse or release of its key.
 func canWaitForFallbackReservation(ctx context.Context, tx bun.Tx, route currentFallbackCalculationRoute, key string) (bool, error) {
 	var wait bool
 	// If settlement won the race since ReserveAutomaticScore, the same key
@@ -29,14 +29,26 @@ func canWaitForFallbackReservation(ctx context.Context, tx bun.Tx, route current
 		WHERE t.group_id=g.group_id AND t.target_generation<? AND r.quiesced_at IS NULL
 		AND o.state IN ('queued','running') AND r.state IN ('queued','running','waiting_provider')
 		AND a.current_phase IN ('fallback_current_wait','fallback_current_calculation')
-		AND r.pending_artist_decision->'fallback'='true'::jsonb
+		AND ((r.pending_artist_decision->'fallback'='true'::jsonb
 		AND r.pending_artist_decision->>'automatic_score_key'=?
 		AND r.pending_artist_decision->'attempt'=to_jsonb(o.attempt)
 		AND r.pending_artist_decision->'generation'=to_jsonb(t.target_generation)
 		AND r.pending_artist_decision->'phase_revision'=to_jsonb(a.revision)
 		AND r.pending_artist_decision->'reservation_job_id'=g.blocked_mb_scores->?::text)
+		OR (r.pending_artist_decision IS NULL AND a.current_phase='fallback_current_calculation'
+			AND r.state='running' AND o.state='running' AND o.kind='matching_evaluation_v1'
+			AND o.river_job_id=r.current_river_job_id AND r.active_river_job_id=r.current_river_job_id
+			AND r.active_execution_epoch=r.execution_epoch AND EXISTS (
+				SELECT FROM matching_delivery d JOIN river_job j ON j.id=d.river_job_id
+				WHERE d.run_id=r.id AND d.operation_attempt=o.attempt AND d.consumed_at IS NULL
+				AND d.claimed_execution_epoch=r.execution_epoch AND d.claimed_attempted_at=j.attempted_at
+				AND j.id=r.active_river_job_id AND to_jsonb(j.id)=g.blocked_mb_scores->?::text
+				AND j.state='running' AND j.attempt=r.active_river_attempt
+				AND j.kind=? AND j.queue=? AND j.args=jsonb_build_object('operation_id',r.id::text)
+				AND j.metadata->'melotrove_matching_epoch'=to_jsonb(r.execution_epoch)
+				AND NOT jsonb_exists(j.metadata,'cancel_attempted_at')))))
 		FROM incoming_matching_generation g WHERE g.group_id=?`,
-		key, route.Generation, key, key, route.GroupID).Scan(ctx, &wait)
+		key, route.Generation, key, key, key, (CurrentFallbackCalculationJobArgs{}).Kind(), MatchingLocalQueue, route.GroupID).Scan(ctx, &wait)
 	return wait, err
 }
 
