@@ -5,6 +5,7 @@ import type {
   SetupStateBody,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
+import { acoustIDStatus } from "../../ui/features/AcoustIDKeys";
 import type { SetupScreenSummaryStepView } from "../../ui/features/setup/SetupScreenView";
 import type { SetupSummaryTool } from "../../ui/features/setup/SetupSummaryView";
 import {
@@ -94,7 +95,11 @@ export function useSetupSummaryModel(
               : undefined,
         },
         lrclibEnabled: state.settings.lrclib_enabled,
-        hasAcoustIdKey: state.settings.has_acoustid_application_key,
+        acoustID: acoustIDStatus(
+          state.settings.has_acoustid_application_key,
+          state.settings.has_acoustid_user_key,
+          state.settings.acoustid_keys_verified,
+        ),
         genreCatalogReady: state.genre_catalog.ready,
       },
       technical: {

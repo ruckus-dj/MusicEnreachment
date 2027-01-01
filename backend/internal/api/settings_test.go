@@ -17,28 +17,28 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
-type acoustIDVerifierFunc func(context.Context, string) error
+type acoustIDVerifierFunc func(context.Context, string, string) error
 
-func (f acoustIDVerifierFunc) VerifyApplicationKey(ctx context.Context, key string) error {
-	return f(ctx, key)
+func (f acoustIDVerifierFunc) VerifyKeys(ctx context.Context, key, user string) error {
+	return f(ctx, key, user)
 }
 
 func TestAcoustIDApplicationKeyWriteOnlyLifecycle(t *testing.T) {
 	store := apiSettingsStore{}
 	registry := settings.New(store, nil)
 	setup := service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
-		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string) error { return nil }))
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string, string) error { return nil }))
 	handler := api.HandlerWithSetup(setup)
 	secret := " arbitrary:key value "
 
-	request := httptest.NewRequest(http.MethodPut, "/settings/acoustid/application-key", strings.NewReader(`{"key":" arbitrary:key value "}`))
+	request := httptest.NewRequest(http.MethodPut, "/settings/acoustid/keys", strings.NewReader(`{"application_key":" arbitrary:key value ","user_key":"private-user-value"}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("set key status=%d body=%s", response.Code, response.Body.String())
 	}
-	if store[settings.AcoustIDApplicationKey] != secret {
+	if store[settings.AcoustIDApplicationKey] != secret || store[settings.AcoustIDUserKey] != "private-user-value" {
 		t.Fatalf("stored key=%q, want exact supplied value", store[settings.AcoustIDApplicationKey])
 	}
 	if err := registry.CompleteSetup(context.Background()); err != nil {
@@ -57,12 +57,12 @@ func TestAcoustIDApplicationKeyWriteOnlyLifecycle(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"has_acoustid_application_key":true`) || strings.Contains(response.Body.String(), secret) {
 		t.Fatalf("GET settings status=%d body=%s, want presence only", response.Code, response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), `"acoustid_application_key_verified":true`) {
+	if !strings.Contains(response.Body.String(), `"acoustid_keys_verified":true`) || !strings.Contains(response.Body.String(), `"has_acoustid_user_key":true`) || strings.Contains(response.Body.String(), "private-user-value") || strings.Contains(response.Body.String(), secret) {
 		t.Fatalf("GET settings status=%d body=%s, want verified checkmark", response.Code, response.Body.String())
 	}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/setup", nil))
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"acoustid_application_key_verified":true`) {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"acoustid_keys_verified":true`) || !strings.Contains(response.Body.String(), `"has_acoustid_user_key":true`) || strings.Contains(response.Body.String(), "private-user-value") || strings.Contains(response.Body.String(), secret) {
 		t.Fatalf("GET setup status=%d body=%s, want public verified checkmark", response.Code, response.Body.String())
 	}
 
@@ -71,13 +71,54 @@ func TestAcoustIDApplicationKeyWriteOnlyLifecycle(t *testing.T) {
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("delete key status=%d body=%s", response.Code, response.Body.String())
 	}
-	if _, exists := store[settings.AcoustIDApplicationKey]; exists {
+	if _, exists := store[settings.AcoustIDApplicationKey]; exists || store[settings.AcoustIDUserKey] != "private-user-value" || store[settings.AcoustIDKeysVerifiedKey] != "" {
 		t.Fatal("expected AcoustID application key setting to be absent after delete")
 	}
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/settings", nil))
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"has_acoustid_application_key":false`) || strings.Contains(response.Body.String(), secret) {
 		t.Fatalf("GET after delete status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestAcoustIDUpgradeAndUserRotation(t *testing.T) {
+	store := apiSettingsStore{settings.AcoustIDApplicationKey: "installed-client", "acoustid_application_key_verified": "true"}
+	var probes int
+	setup := service.NewSetup(store, settings.New(store, nil), settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(_ context.Context, client, user string) error {
+			probes++
+			if client != "installed-client" {
+				t.Fatal("client changed")
+			}
+			if user == "first-user" {
+				return nil
+			}
+			return fmt.Errorf("%w: %s", acoustid.ErrUserKeyRequired, user)
+		}))
+	handler := api.HandlerWithSetup(setup)
+	check := func(method, path, body string, status int) {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != status || strings.Contains(response.Body.String(), "installed-client") || strings.Contains(response.Body.String(), "private-candidate") || strings.Contains(response.Body.String(), "first-user") {
+			t.Fatalf("unexpected status or secret exposure, status=%d", response.Code)
+		}
+	}
+	const path = "/settings/acoustid/keys"
+	check(http.MethodPut, path, `{}`, 422)
+	check(http.MethodPut, path, `{"application_key":"private-candidate"}`, 422)
+	check(http.MethodPut, path, `{"user_key":["private-candidate"]}`, 422)
+	check(http.MethodPut, path, `{"application_key":"other-client","user_key":"private-candidate"}`, 422)
+	check(http.MethodPut, path, `{"user_key":"first-user"}`, 204)
+	check(http.MethodPut, path, `{"user_key":"private-candidate"}`, 422)
+	if probes != 2 || store[settings.AcoustIDUserKey] != "first-user" || store[settings.AcoustIDKeysVerifiedKey] != "true" {
+		t.Fatal("failed replacement changed credentials or wrong number of probes")
+	}
+	check(http.MethodDelete, "/settings/acoustid/user-key", "", 204)
+	if store[settings.AcoustIDUserKey] != "" || store[settings.AcoustIDKeysVerifiedKey] != "" || store[settings.AcoustIDApplicationKey] != "installed-client" {
+		t.Fatal("incorrect user key deletion")
 	}
 }
 
@@ -136,15 +177,14 @@ func TestAcoustIDApplicationKeyRejectedDoesNotReplaceSavedKey(t *testing.T) {
 	store := apiSettingsStore{}
 	registry := settings.New(store, nil)
 	legacy := "legacy-application-key"
-	if err := store.SetOrDeleteAcoustIDCredential(context.Background(), &legacy, false); err != nil {
-		t.Fatal(err)
-	}
+	store[settings.AcoustIDApplicationKey] = legacy
+	store[settings.AcoustIDUserKey] = "saved-user"
 	const (
 		candidate    = "recognizable-candidate-key"
 		upstreamText = "recognizable-upstream-diagnostic"
 	)
 	setup := service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
-		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string) error {
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string, string) error {
 			return fmt.Errorf("%w: %s", acoustid.ErrApplicationKeyRejected, upstreamText)
 		}))
 	handler := api.HandlerWithSetup(setup)
@@ -161,7 +201,7 @@ func TestAcoustIDApplicationKeyRejectedDoesNotReplaceSavedKey(t *testing.T) {
 	if store[settings.AcoustIDApplicationKey] != legacy {
 		t.Fatalf("saved key=%q, want preserved legacy key", store[settings.AcoustIDApplicationKey])
 	}
-	if _, exists := store[settings.AcoustIDApplicationKeyVerifiedKey]; exists {
+	if _, exists := store[settings.AcoustIDKeysVerifiedKey]; exists {
 		t.Fatal("rejected key acquired a verification checkmark")
 	}
 
@@ -169,7 +209,7 @@ func TestAcoustIDApplicationKeyRejectedDoesNotReplaceSavedKey(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/settings", nil))
 	if response.Code != http.StatusOK ||
 		!strings.Contains(response.Body.String(), `"has_acoustid_application_key":true`) ||
-		strings.Contains(response.Body.String(), `"acoustid_application_key_verified"`) {
+		strings.Contains(response.Body.String(), `"acoustid_keys_verified"`) {
 		t.Fatalf("legacy key settings status=%d body=%s, want presence without checkmark", response.Code, response.Body.String())
 	}
 }
@@ -178,12 +218,11 @@ func TestAcoustIDApplicationKeyUpstreamFailureDoesNotReplaceSavedKey(t *testing.
 	store := apiSettingsStore{}
 	registry := settings.New(store, nil)
 	legacy := "legacy-application-key"
-	if err := store.SetOrDeleteAcoustIDCredential(context.Background(), &legacy, false); err != nil {
-		t.Fatal(err)
-	}
+	store[settings.AcoustIDApplicationKey] = legacy
+	store[settings.AcoustIDUserKey] = "saved-user"
 	const upstreamText = "recognizable-upstream-diagnostic"
 	setup := service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
-		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string) error {
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string, string) error {
 			return fmt.Errorf("%w: %s", acoustid.ErrResponse, upstreamText)
 		}))
 	handler := api.HandlerWithSetup(setup)
@@ -207,7 +246,7 @@ func TestAcoustIDApplicationKeyWhitespaceOnlyIsRejectedBeforeVerification(t *tes
 	registry := settings.New(store, nil)
 	var verifierCalls int
 	setup := service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
-		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string) error {
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(context.Context, string, string) error {
 			verifierCalls++
 			return nil
 		}))

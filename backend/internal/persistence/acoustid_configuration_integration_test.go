@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -23,13 +24,39 @@ func TestAcoustIDCredentialFenceWithPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	repository := persistence.NewSettingsRepository(database)
 
-	first := "opaque-test-key-one"
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &first, true); err != nil {
-		t.Fatalf("save first key: %v", err)
+	registry := settings.New(repository, nil)
+	read := func() settings.AcoustIDCredentials {
+		t.Helper()
+		c, err := registry.ReadAcoustIDCredentials(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
-	key, present, firstRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || key != first || firstRevision == "" {
-		t.Fatalf("first credential snapshot = (%q, %t, %q), err=%v", key, present, firstRevision, err)
+	save := func(revision, application, user string) settings.AcoustIDCredentials {
+		t.Helper()
+		if err := registry.SaveAcoustIDCredentials(ctx, revision, application, user); err != nil {
+			t.Fatal(err)
+		}
+		c := read()
+		if !c.Ready() || c.ApplicationKey != application || c.UserKey != user {
+			t.Fatal("verified pair was not saved atomically")
+		}
+		return c
+	}
+	const client, user = "opaque-client", "opaque-user"
+	if read() != (settings.AcoustIDCredentials{}) {
+		t.Fatal("expected empty initial snapshot")
+	}
+	if err := repository.SaveAcoustIDCredentials(ctx, "", client, ""); err == nil || read() != (settings.AcoustIDCredentials{}) {
+		t.Fatal("partial initial installation accepted")
+	}
+	first := save("", client, user)
+	if err := registry.SaveAcoustIDCredentials(ctx, first.Revision, "other-client", "other-user"); err == nil || read() != first {
+		t.Fatal("both keys replaced in one edit")
+	}
+	if err := registry.SaveAcoustIDCredentials(ctx, "", "stale-client", user); !errors.Is(err, settings.ErrAcoustIDConfigurationChanged) {
+		t.Fatal("concurrent first installation was not fenced")
 	}
 	sourceID, providerID := assertAcoustIDRegistration(t, ctx, database)
 	cacheKey := "acoustid-lookup:fixture"
@@ -38,22 +65,23 @@ func TestAcoustIDCredentialFenceWithPostgreSQL(t *testing.T) {
 		t.Fatalf("seed accepted AcoustID response: %v", err)
 	}
 
-	// Replacing with identical content is a no-op for the fence identity.
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &first, true); err != nil {
-		t.Fatalf("save unchanged key: %v", err)
+	if save(first.Revision, client, user) != first {
+		t.Fatal("identical pair changed revision")
 	}
-	_, _, unchangedRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || unchangedRevision != firstRevision {
-		t.Fatalf("unchanged key revision = %q, err=%v; want %q", unchangedRevision, err, firstRevision)
+	second := save(first.Revision, client, "other-user")
+	if second.Revision == first.Revision {
+		t.Fatal("user rotation did not advance revision")
 	}
-
-	second := "opaque-test-key-two"
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &second, true); err != nil {
-		t.Fatalf("replace key: %v", err)
+	restored := save(second.Revision, client, user)
+	if restored.Revision == second.Revision || restored.Revision == first.Revision {
+		t.Fatal("restoring a pair reused its previous revision")
 	}
-	key, present, secondRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || key != second || secondRevision == firstRevision {
-		t.Fatalf("replacement snapshot = (%q, %t, %q), err=%v", key, present, secondRevision, err)
+	if err := registry.SaveAcoustIDCredentials(ctx, first.Revision, "stale-client", user); !errors.Is(err, settings.ErrAcoustIDConfigurationChanged) || read() != restored {
+		t.Fatal("stale probe overwrote a restored pair")
+	}
+	replaced := save(restored.Revision, "other-client", user)
+	if replaced.Revision == restored.Revision {
+		t.Fatal("client rotation did not advance revision")
 	}
 	secondSourceID, _ := assertAcoustIDRegistration(t, ctx, database)
 	if secondSourceID != sourceID {
@@ -61,12 +89,15 @@ func TestAcoustIDCredentialFenceWithPostgreSQL(t *testing.T) {
 	}
 	assertAcoustIDCachePayload(t, ctx, database, sourceID, cacheKey, `{"results": [], "available": true}`, "accepted-response-revision", 1, 7)
 
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, nil, false); err != nil {
-		t.Fatalf("delete key: %v", err)
+	if err := registry.DeleteAcoustIDApplicationKey(ctx); err != nil {
+		t.Fatal(err)
 	}
-	key, present, deletedRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || present || key != "" || deletedRevision == secondRevision {
-		t.Fatalf("deleted snapshot = (%q, %t, %q), err=%v", key, present, deletedRevision, err)
+	deleted := read()
+	if deleted.ApplicationKey != "" || deleted.UserKey != user || deleted.Verified || deleted.Revision == replaced.Revision || deleted.Revision == "" {
+		t.Fatal("client deletion lost user key or retained proof or revision")
+	}
+	if err := registry.SaveAcoustIDCredentials(ctx, replaced.Revision, "other-client", "new-user"); !errors.Is(err, settings.ErrAcoustIDConfigurationChanged) || read() != deleted {
+		t.Fatal("stale probe recreated deleted client")
 	}
 	deletedSourceID, _ := assertAcoustIDRegistration(t, ctx, database)
 	if deletedSourceID != sourceID {
@@ -74,13 +105,15 @@ func TestAcoustIDCredentialFenceWithPostgreSQL(t *testing.T) {
 	}
 	assertAcoustIDCachePayload(t, ctx, database, sourceID, cacheKey, `{"results": [], "available": true}`, "accepted-response-revision", 1, 7)
 
-	// Repeated deletion does not advance the revision when no key exists.
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, nil, false); err != nil {
-		t.Fatalf("repeat deletion: %v", err)
+	if err := registry.DeleteAcoustIDApplicationKey(ctx); err != nil || read() != deleted {
+		t.Fatal("repeated deletion changed configuration")
 	}
-	_, _, repeatedDeleteRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || repeatedDeleteRevision != deletedRevision {
-		t.Fatalf("repeat-delete revision = %q, err=%v; want %q", repeatedDeleteRevision, err, deletedRevision)
+	if err := registry.DeleteAcoustIDUserKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	empty := read()
+	if empty.ApplicationKey != "" || empty.UserKey != "" || empty.Verified || empty.Revision == "" || empty.Revision == deleted.Revision {
+		t.Fatal("deleting last key did not retain a fresh revision")
 	}
 }
 
@@ -90,8 +123,8 @@ func TestAcoustIDSameKeySaveRepairsOnlyExplicitly(t *testing.T) {
 	ctx := context.Background()
 	repository := persistence.NewSettingsRepository(database)
 	key := "opaque-inconsistent-key"
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &key, true); err != nil {
-		t.Fatalf("seed credential before introducing inconsistent state: %v", err)
+	if err := repository.SaveAcoustIDCredentials(ctx, "", key, "user"); err != nil {
+		t.Fatal(err)
 	}
 	sourceID, providerID := assertAcoustIDRegistration(t, ctx, database)
 	cacheKey := "acoustid-lookup:inconsistent-revision-fixture"
@@ -103,21 +136,21 @@ func TestAcoustIDSameKeySaveRepairsOnlyExplicitly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	observed, present, revision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || observed != key || revision != "" {
-		t.Fatalf("read inconsistent credential = (%q,%t,%q), err=%v", observed, present, revision, err)
+	observed, err := repository.ReadAcoustIDCredentials(ctx)
+	if err != nil || observed.ApplicationKey != key || observed.UserKey != "user" || observed.Revision != "" || observed.Ready() {
+		t.Fatal("missing revision was treated as ready")
 	}
 	var identityCount int
 	if err := database.NewRaw(`SELECT count(*) FROM app_setting WHERE setting_name='internal_acoustid_config_identity'`).Scan(ctx, &identityCount); err != nil || identityCount != 0 {
 		t.Fatalf("read repaired credential identity count=%d err=%v; reads must not backfill", identityCount, err)
 	}
 
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &key, true); err != nil {
-		t.Fatalf("explicitly save same key: %v", err)
+	if err := repository.SaveAcoustIDCredentials(ctx, "", key, "user"); err != nil {
+		t.Fatal(err)
 	}
-	observed, present, revision, err = repository.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || observed != key || revision == "" {
-		t.Fatalf("explicit save did not establish revision: (%q,%t,%q), err=%v", observed, present, revision, err)
+	observed, err = repository.ReadAcoustIDCredentials(ctx)
+	if err != nil || !observed.Ready() {
+		t.Fatal("explicit save did not establish revision")
 	}
 	repairedSourceID, _ := assertAcoustIDRegistration(t, ctx, database)
 	if repairedSourceID != sourceID {
@@ -128,12 +161,11 @@ func TestAcoustIDSameKeySaveRepairsOnlyExplicitly(t *testing.T) {
 	if err := database.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=?`, sourceID).Scan(ctx, &responseCount); err != nil || responseCount != 1 {
 		t.Fatalf("same-key revision establishment changed cache rows: count=%d err=%v", responseCount, err)
 	}
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &key, true); err != nil {
-		t.Fatalf("repeat same-key save: %v", err)
+	if err := repository.SaveAcoustIDCredentials(ctx, observed.Revision, key, "user"); err != nil {
+		t.Fatal(err)
 	}
-	_, _, repeatedRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil || repeatedRevision != revision {
-		t.Fatalf("repeat same-key save revision=%q err=%v; want %q", repeatedRevision, err, revision)
+	if repeated, err := repository.ReadAcoustIDCredentials(ctx); err != nil || repeated != observed {
+		t.Fatal("repeat save changed repaired configuration")
 	}
 }
 
@@ -144,61 +176,59 @@ func TestAcoustIDCredentialVerificationIsAtomicWithRevision(t *testing.T) {
 	repository := persistence.NewSettingsRepository(database)
 	registry := settings.New(repository, nil)
 
-	key := "opaque-verification-key"
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &key, false); err != nil {
-		t.Fatalf("save unverified key: %v", err)
-	}
-	_, _, firstRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil {
+	// Existing installations have a client, a revision and a client-only proof.
+	revision := uuid.NewString()
+	if _, err := database.NewRaw(`INSERT INTO app_setting(setting_name, setting_value) VALUES
+		('acoustid_application_key', 'legacy-client'), ('acoustid_application_key_verified', 'true'),
+		('internal_acoustid_config_identity', ?)`, revision).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	runtimeSettings, err := registry.ReadRuntimeSettings(ctx)
-	if err != nil {
+	checkRuntime := func(user, verified bool) {
+		t.Helper()
+		runtime, err := registry.ReadRuntimeSettings(ctx)
+		if err != nil || !runtime.HasAcoustIDApplicationKey || runtime.HasAcoustIDUserKey != user || runtime.AcoustIDKeysVerified != verified {
+			t.Fatal("unexpected AcoustID runtime flags")
+		}
+		snapshot, err := repository.GetRuntimeSettingsValues(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range snapshot.Values {
+			if name == settings.AcoustIDApplicationKey || name == settings.AcoustIDUserKey || value == "legacy-client" || value == "personal-user" {
+				t.Fatal("runtime values exposed AcoustID credentials")
+			}
+		}
+	}
+	checkRuntime(false, false)
+	legacy, err := registry.ReadAcoustIDCredentials(ctx)
+	if err != nil || legacy.Verified || legacy.ApplicationKey != "legacy-client" || legacy.Revision != revision {
+		t.Fatal("legacy client or verification handled incorrectly")
+	}
+	if err := registry.SaveAcoustIDCredentials(ctx, revision, legacy.ApplicationKey, "personal-user"); err != nil {
 		t.Fatal(err)
 	}
-	if !runtimeSettings.HasAcoustIDApplicationKey || runtimeSettings.AcoustIDApplicationKeyVerified {
-		t.Fatalf("unverified runtime settings = has:%t verified:%t", runtimeSettings.HasAcoustIDApplicationKey, runtimeSettings.AcoustIDApplicationKeyVerified)
+	checkRuntime(true, true)
+	pair, err := registry.ReadAcoustIDCredentials(ctx)
+	if err != nil || !pair.Ready() || pair.Revision == revision {
+		t.Fatal("adding the personal key did not establish a new verified revision")
 	}
-
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &key, true); err != nil {
-		t.Fatalf("record verification for unchanged key: %v", err)
-	}
-	_, _, verifiedRevision, err := repository.ReadAcoustIDCredential(ctx)
-	if err != nil {
+	if _, err := database.NewRaw(`DELETE FROM app_setting WHERE setting_name='acoustid_keys_verified'`).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if verifiedRevision != firstRevision {
-		t.Fatalf("verification rotated revision %q -> %q; same key must keep its fence", firstRevision, verifiedRevision)
-	}
-	runtimeSettings, err = registry.ReadRuntimeSettings(ctx)
-	if err != nil {
+	checkRuntime(true, false)
+	if err := registry.SaveAcoustIDCredentials(ctx, pair.Revision, pair.ApplicationKey, pair.UserKey); err != nil {
 		t.Fatal(err)
 	}
-	if !runtimeSettings.AcoustIDApplicationKeyVerified {
-		t.Fatal("verified proof was not exposed in the runtime snapshot")
+	if verified, err := registry.ReadAcoustIDCredentials(ctx); err != nil || verified != pair {
+		t.Fatal("reverification changed the pair revision")
 	}
-
-	replacement := "opaque-replacement-key"
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, &replacement, false); err != nil {
-		t.Fatalf("replace with unverified key: %v", err)
-	}
-	runtimeSettings, err = registry.ReadRuntimeSettings(ctx)
-	if err != nil {
+	if err := registry.DeleteAcoustIDUserKey(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if runtimeSettings.AcoustIDApplicationKeyVerified {
-		t.Fatal("replacement key inherited the previous verification proof")
-	}
-
-	if err := repository.SetOrDeleteAcoustIDCredential(ctx, nil, false); err != nil {
-		t.Fatalf("delete key: %v", err)
-	}
-	runtimeSettings, err = registry.ReadRuntimeSettings(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtimeSettings.HasAcoustIDApplicationKey || runtimeSettings.AcoustIDApplicationKeyVerified {
-		t.Fatalf("deleted runtime settings = has:%t verified:%t", runtimeSettings.HasAcoustIDApplicationKey, runtimeSettings.AcoustIDApplicationKeyVerified)
+	checkRuntime(false, false)
+	if remaining, err := registry.ReadAcoustIDCredentials(ctx); err != nil || remaining.ApplicationKey != legacy.ApplicationKey ||
+		remaining.UserKey != "" || remaining.Verified || remaining.Revision == pair.Revision {
+		t.Fatal("user deletion lost client or retained proof or revision")
 	}
 }
 

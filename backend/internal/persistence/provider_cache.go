@@ -86,11 +86,11 @@ func (repository *ProviderCacheRepository) BeginAcoustIDRefresh(ctx context.Cont
 		if err := lockAcoustIDCacheKeys(ctx, tx, sourceID, []string{cacheKey}, false); err != nil {
 			return fmt.Errorf("begin AcoustID refresh: %w", err)
 		}
-		var revision string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='internal_acoustid_config_identity'`).Scan(ctx, &revision); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		configured, revision, err := readAcoustIDReadiness(ctx, tx)
+		if err != nil {
 			return fmt.Errorf("begin AcoustID refresh: read credential revision: %w", err)
 		}
-		if revision != expectedRevision {
+		if !configured || revision != expectedRevision {
 			return fmt.Errorf("begin AcoustID refresh: credential configuration changed")
 		}
 		var source ProviderSource
@@ -129,11 +129,11 @@ func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Con
 		if err := lockAcoustIDCacheKeys(ctx, tx, ticket.ProviderSourceID, []string{ticket.CacheKey}, false); err != nil {
 			return fmt.Errorf("apply AcoustID response: %w", err)
 		}
-		var revision string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='internal_acoustid_config_identity'`).Scan(ctx, &revision); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		configured, revision, err := readAcoustIDReadiness(ctx, tx)
+		if err != nil {
 			return fmt.Errorf("apply AcoustID response: read credential revision: %w", err)
 		}
-		if revision != expectedRevision {
+		if !configured || revision != expectedRevision {
 			return fmt.Errorf("apply AcoustID response: credential configuration changed")
 		}
 		var kind, state, identity, key string
@@ -160,7 +160,7 @@ func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Con
 		if generation != ticket.Generation || order != ticket.FetchOrder {
 			return fmt.Errorf("apply AcoustID response: refresh generation is stale")
 		}
-		_, err := tx.NewRaw(`UPDATE provider_response_cache SET payload=?::jsonb,fetched_at=?,revision=NULL WHERE provider_source_id=? AND cache_key=?`, string(payload), fetchedAt, ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx)
+		_, err = tx.NewRaw(`UPDATE provider_response_cache SET payload=?::jsonb,fetched_at=?,revision=NULL WHERE provider_source_id=? AND cache_key=?`, string(payload), fetchedAt, ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx)
 		return err
 	})
 }

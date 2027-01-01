@@ -47,6 +47,8 @@ var (
 	ErrRequest                = errors.New("AcoustID lookup request failed")
 	ErrResponse               = errors.New("invalid AcoustID lookup response")
 	ErrApplicationKeyRejected = errors.New("AcoustID application key was rejected")
+	ErrUserKeyRequired        = errors.New("AcoustID user key is required")
+	ErrKeysRejected           = errors.New("AcoustID rejected the key verification request")
 	errAdmissionDeadline      = errors.New("AcoustID admission deadline")
 	errSlotDeadline           = errors.New("AcoustID HTTP slot deadline")
 	errRateLimitDeadline      = errors.New("AcoustID rate limit deadline")
@@ -54,9 +56,27 @@ var (
 	errEmptyResponse          = errors.New("AcoustID returned an empty response")
 )
 
-type httpStatusError struct{ status int }
+type httpStatusError struct {
+	status int
+	code   int
+}
+
+// ResponseCode returns only known AcoustID error codes, never upstream text.
+func ResponseCode(err error) int {
+	var failure httpStatusError
+	if errors.As(err, &failure) {
+		switch failure.code {
+		case 4, 21, 14:
+			return failure.code
+		}
+	}
+	return 0
+}
 
 func (failure httpStatusError) Error() string {
+	if code := ResponseCode(failure); code != 0 {
+		return fmt.Sprintf("AcoustID returned HTTP %d (code %d).", failure.status, code)
+	}
 	return fmt.Sprintf("AcoustID returned HTTP %d.", failure.status)
 }
 func (failure httpStatusError) Unwrap() error { return ErrResponse }
@@ -107,7 +127,7 @@ type Client struct {
 	transportTimeout bool
 }
 
-// LookupResult is unavailable when no application key was configured.
+// LookupResult is unavailable when either key is missing.
 type LookupResult struct {
 	Available bool            `json:"available"`
 	Matches   []Match         `json:"results"`
@@ -155,12 +175,12 @@ func newPublicLookupClient(endpoint string, transport http.RoundTripper) *Client
 	}
 }
 
-// Lookup sends the application key in the form body, never in the URL.
-func (c *Client) Lookup(ctx context.Context, applicationKey, fingerprint string, durationSeconds int) (LookupResult, error) {
+// Lookup sends both keys in the form body, never in the URL.
+func (c *Client) Lookup(ctx context.Context, applicationKey, userKey, fingerprint string, durationSeconds int) (LookupResult, error) {
 	if durationSeconds < 0 {
 		return LookupResult{}, ErrInvalidInput
 	}
-	if strings.TrimSpace(applicationKey) == "" {
+	if strings.TrimSpace(applicationKey) == "" || strings.TrimSpace(userKey) == "" {
 		return LookupResult{Available: false}, nil
 	}
 
@@ -170,6 +190,7 @@ func (c *Client) Lookup(ctx context.Context, applicationKey, fingerprint string,
 	// as gzip via Accept-Encoding and decoded in readResponse.
 	form := url.Values{
 		"client":      {applicationKey},
+		"user":        {userKey},
 		"fingerprint": {fingerprint},
 		"duration":    {strconv.Itoa(durationSeconds)},
 		"meta":        {requestMeta},
@@ -179,7 +200,7 @@ func (c *Client) Lookup(ctx context.Context, applicationKey, fingerprint string,
 		return LookupResult{}, err
 	}
 	if response.statusCode != http.StatusOK {
-		return LookupResult{}, httpStatusError{status: response.statusCode}
+		return LookupResult{}, response.failure()
 	}
 	if len(bytes.TrimSpace(response.body)) == 0 {
 		return LookupResult{}, errEmptyResponse
@@ -187,63 +208,47 @@ func (c *Client) Lookup(ctx context.Context, applicationKey, fingerprint string,
 	if response.mediaType != "application/json" {
 		return LookupResult{}, ErrResponse
 	}
-	data := response.body
+	// Derive both raw payloads and normalized IDs from the same safe document.
+	data, err := scrubCredentialEcho(response.body, applicationKey, userKey)
+	if err != nil {
+		return LookupResult{}, ErrResponse
+	}
 	result, err := parseResponse(data)
 	if err != nil {
 		return LookupResult{}, ErrResponse
 	}
-	result.Raw, err = scrubCredentialEcho(data, applicationKey)
-	if err != nil {
-		return LookupResult{}, ErrResponse
-	}
-	for index := range result.Matches {
-		result.Matches[index].Raw, err = scrubCredentialEcho(result.Matches[index].Raw, applicationKey)
-		if err != nil {
-			return LookupResult{}, ErrResponse
-		}
-	}
+	result.Raw = data
 	return result, nil
 }
 
-// VerifyApplicationKey performs one fixed lookup probe. A successful response
-// proves that AcoustID accepted the application key; an empty result is still a
-// success. The supplied key travels only in the POST body.
-func (c *Client) VerifyApplicationKey(ctx context.Context, applicationKey string) error {
-	if strings.TrimSpace(applicationKey) == "" {
+// VerifyKeys performs one fixed track lookup. An empty result is a success.
+func (c *Client) VerifyKeys(ctx context.Context, applicationKey, userKey string) error {
+	if strings.TrimSpace(applicationKey) == "" || strings.TrimSpace(userKey) == "" {
 		return ErrInvalidInput
 	}
 	response, err := c.postForm(ctx, url.Values{
 		"client":  {applicationKey},
+		"user":    {userKey},
 		"trackid": {applicationKeyProbeTrackID},
 	})
 	if err != nil {
 		return err
 	}
+	if response.statusCode != http.StatusOK {
+		failure := response.failure()
+		if response.statusCode == http.StatusBadRequest && ResponseCode(failure) == 0 {
+			return errors.Join(ErrKeysRejected, failure)
+		}
+		return failure
+	}
 	if response.mediaType != "application/json" {
 		return ErrResponse
 	}
-	switch response.statusCode {
-	case http.StatusOK:
-		payload, err := parseVerificationResponse(response.body)
-		if err != nil {
-			return ErrResponse
-		}
-		if payload.Status == "ok" {
-			return nil
-		}
-		return ErrResponse
-	case http.StatusBadRequest:
-		payload, err := parseVerificationResponse(response.body)
-		if err != nil {
-			return ErrResponse
-		}
-		if payload.rejectsApplicationKey() {
-			return ErrApplicationKeyRejected
-		}
-		return ErrResponse
-	default:
+	var payload rawResponse
+	if json.Unmarshal(response.body, &payload) != nil || payload.Status != "ok" {
 		return ErrResponse
 	}
+	return nil
 }
 
 type formResponse struct {
@@ -422,7 +427,7 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 	data, err := readResponse(response, trace)
 	if err != nil {
 		if response.StatusCode != http.StatusOK {
-			return formResponse{}, httpStatusError{status: response.StatusCode}
+			return formResponse{statusCode: response.StatusCode}, nil
 		}
 		return formResponse{}, safeRequestFailure(ctx, err, ErrResponse)
 	}
@@ -456,31 +461,36 @@ func safeRequestFailure(ctx context.Context, err, fallback error) error {
 	return fallback
 }
 
-type verificationResponse struct {
-	Status string `json:"status"`
-	Error  *struct {
-		Code int `json:"code"`
-	} `json:"error"`
-}
-
-func (response verificationResponse) rejectsApplicationKey() bool {
-	return response.Status == "error" && response.Error != nil && response.Error.Code == 4
-}
-
-func parseVerificationResponse(data []byte) (verificationResponse, error) {
-	var payload verificationResponse
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&payload); err != nil {
-		return verificationResponse{}, err
+func (response formResponse) failure() error {
+	failure := httpStatusError{status: response.statusCode}
+	if response.mediaType != "application/json" ||
+		(response.statusCode != http.StatusBadRequest && response.statusCode != http.StatusTooManyRequests) {
+		return failure
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return verificationResponse{}, errors.New("trailing response data")
+	var payload struct {
+		Status string `json:"status"`
+		Error  struct {
+			Code int `json:"code"`
+		} `json:"error"`
 	}
-	if payload.Status == "" {
-		return verificationResponse{}, errors.New("missing response status")
+	if json.Unmarshal(response.body, &payload) != nil || payload.Status != "error" {
+		return failure
 	}
-	return payload, nil
+	if payload.Error.Code == 14 {
+		failure.code = 14
+		return failure
+	}
+	if response.statusCode == http.StatusBadRequest {
+		switch payload.Error.Code {
+		case 4:
+			failure.code = 4
+			return errors.Join(ErrApplicationKeyRejected, failure)
+		case 21:
+			failure.code = 21
+			return errors.Join(ErrUserKeyRequired, failure)
+		}
+	}
+	return failure
 }
 
 // LookupDuration matches fpcalc/pyacoustid's positive float-to-int conversion.
@@ -494,35 +504,52 @@ func LookupDuration(savedReportedDuration float64) (int, bool) {
 	return duration, duration > 0
 }
 
-func scrubCredentialEcho(data []byte, secret string) (json.RawMessage, error) {
+func scrubCredentialEcho(data []byte, applicationKey, userKey string) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal(data, &value); err != nil {
-		return nil, err
+	if err := decoder.Decode(&value); err != nil || len(bytes.TrimSpace(data[decoder.InputOffset():])) != 0 {
+		return nil, ErrResponse
 	}
-	value = redactJSON(value, secret)
-	clean, err := json.Marshal(value)
-	return clean, err
+	// An upstream diagnostic can echo the original form before URL decoding.
+	clientForm, userForm := url.QueryEscape(applicationKey), url.QueryEscape(userKey)
+	// Redact the whole scalar, including overlapping keys and their suffixes.
+	secrets := []string{applicationKey, userKey, clientForm, userForm}
+	redact := func(text string) string {
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				return "[REDACTED]"
+			}
+		}
+		return text
+	}
+	clean, err := json.Marshal(redactJSON(value, redact))
+	if err != nil {
+		return nil, ErrResponse
+	}
+	for _, secret := range secrets {
+		if bytes.Contains(clean, []byte(secret)) {
+			return nil, ErrResponse
+		}
+	}
+	return clean, nil
 }
 
-func redactJSON(value any, secret string) any {
-	if secret == "" {
-		return value
-	}
+func redactJSON(value any, redact func(string) string) any {
 	switch item := value.(type) {
 	case map[string]any:
+		clean := make(map[string]any, len(item))
 		for key, child := range item {
-			cleanKey := strings.ReplaceAll(key, secret, "[REDACTED]")
-			delete(item, key)
-			item[cleanKey] = redactJSON(child, secret)
+			clean[redact(key)] = redactJSON(child, redact)
 		}
-		return item
+		return clean
 	case []any:
 		for index, child := range item {
-			item[index] = redactJSON(child, secret)
+			item[index] = redactJSON(child, redact)
 		}
 		return item
 	case string:
-		return strings.ReplaceAll(item, secret, "[REDACTED]")
+		return redact(item)
 	}
 	return value
 }
@@ -565,13 +592,8 @@ type rawResponse struct {
 
 func parseResponse(data []byte) (LookupResult, error) {
 	var raw rawResponse
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return LookupResult{}, err
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return LookupResult{}, errors.New("trailing response data")
 	}
 	if raw.Status != "ok" || len(raw.Results) == 0 || string(raw.Results) == "null" {
 		return LookupResult{}, errors.New("API status is not ok")

@@ -29,8 +29,8 @@ var (
 	ErrGitHubTokenRejected               = errors.New("GitHub rejected the token")
 	ErrGitHubTokenValidationUnavailable  = errors.New("GitHub token validation is unavailable")
 	ErrGitHubTokenRateLimited            = errors.New("GitHub token validation was rate limited")
-	ErrAcoustIDKeyRejected               = errors.New("AcoustID rejected the application key")
-	ErrAcoustIDKeyValidationUnavailable  = errors.New("AcoustID application key validation is unavailable")
+	ErrAcoustIDKeyRejected               = errors.New("AcoustID rejected the credentials")
+	ErrAcoustIDKeyValidationUnavailable  = errors.New("AcoustID credential validation is unavailable")
 )
 
 type SetupState struct {
@@ -41,33 +41,62 @@ type SetupState struct {
 	GenreCatalog        GenreCatalogSetupState
 }
 
-// AcoustIDKeyVerifier proves that AcoustID accepts an application key before it
-// replaces the saved credential.
+// AcoustIDKeyVerifier probes both keys before the pair can be saved.
 type AcoustIDKeyVerifier interface {
-	VerifyApplicationKey(context.Context, string) error
+	VerifyKeys(context.Context, string, string) error
 }
 
-func (s *SetupService) SetAcoustIDApplicationKey(ctx context.Context, key string) error {
-	if key == "" || len(key) > 4096 || strings.TrimSpace(key) == "" {
-		return fmt.Errorf("AcoustID application key is invalid")
+var ErrAcoustIDKeysIncomplete = errors.New("invalid or incomplete AcoustID credentials")
+
+func (s *SetupService) SetAcoustIDKeys(ctx context.Context, applicationKey, userKey *string) error {
+	if applicationKey == nil && userKey == nil {
+		return ErrAcoustIDKeysIncomplete
+	}
+	pair, err := s.registry.ReadAcoustIDCredentials(ctx)
+	if err != nil {
+		return errors.New("cannot read AcoustID configuration")
+	}
+	if applicationKey != nil && userKey != nil &&
+		(strings.TrimSpace(pair.ApplicationKey) != "" || strings.TrimSpace(pair.UserKey) != "") &&
+		*applicationKey != pair.ApplicationKey && *userKey != pair.UserKey {
+		return ErrAcoustIDKeysIncomplete
+	}
+	if applicationKey != nil {
+		pair.ApplicationKey = *applicationKey
+	}
+	if userKey != nil {
+		pair.UserKey = *userKey
+	}
+	if !pair.ValidKeys() || strings.IndexFunc(pair.ApplicationKey, unicode.IsControl) >= 0 || strings.IndexFunc(pair.UserKey, unicode.IsControl) >= 0 {
+		return ErrAcoustIDKeysIncomplete
 	}
 	if s.acoustIDVerifier == nil {
 		return ErrAcoustIDKeyValidationUnavailable
 	}
-	if err := s.acoustIDVerifier.VerifyApplicationKey(ctx, key); err != nil {
+	if err := s.acoustIDVerifier.VerifyKeys(ctx, pair.ApplicationKey, pair.UserKey); err != nil {
 		switch {
-		case errors.Is(err, acoustid.ErrApplicationKeyRejected):
+		case errors.Is(err, acoustid.ErrApplicationKeyRejected), errors.Is(err, acoustid.ErrUserKeyRequired), errors.Is(err, acoustid.ErrKeysRejected):
 			return ErrAcoustIDKeyRejected
 		case errors.Is(err, acoustid.ErrInvalidInput):
-			return fmt.Errorf("AcoustID application key is invalid")
+			return ErrAcoustIDKeysIncomplete
 		default:
 			return ErrAcoustIDKeyValidationUnavailable
 		}
 	}
-	if err := s.registry.SetAcoustIDApplicationKey(ctx, key); err != nil {
-		return fmt.Errorf("save AcoustID application key: %w", err)
+	// The network probe must not hold the settings lock. Reject a concurrent
+	// edit instead of overwriting the partner key with our earlier snapshot.
+	err = s.registry.SaveAcoustIDCredentials(ctx, pair.Revision, pair.ApplicationKey, pair.UserKey)
+	if errors.Is(err, settings.ErrAcoustIDConfigurationChanged) {
+		return settings.ErrAcoustIDConfigurationChanged
+	}
+	if err != nil {
+		return errors.New("cannot save AcoustID configuration")
 	}
 	return nil
+}
+
+func (s *SetupService) DeleteAcoustIDUserKey(ctx context.Context) error {
+	return s.registry.DeleteAcoustIDUserKey(ctx)
 }
 
 func (s *SetupService) DeleteAcoustIDApplicationKey(ctx context.Context) error {

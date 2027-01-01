@@ -4606,10 +4606,11 @@ export interface RetrySourceAnalysisStepBody {
 }
 
 export interface RuntimeSettingsResponse {
-  acoustid_application_key_verified?: boolean;
+  acoustid_keys_verified?: boolean;
   active_ffmpeg_installation_id?: string;
   active_fpcalc_installation_id?: string;
   has_acoustid_application_key: boolean;
+  has_acoustid_user_key: boolean;
   has_github_token: boolean;
   log_level: string;
   lrclib_enabled: boolean;
@@ -5015,6 +5016,13 @@ export interface UpdateAcoustIDApplicationKeyBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
   key: string;
+}
+
+export interface UpdateAcoustIDKeysBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  application_key?: string;
+  user_key?: string;
 }
 
 export interface UpdateLRCLIBBody {

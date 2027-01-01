@@ -5,6 +5,7 @@ import {
   useState,
 } from "react";
 import { AppButton } from "../../components/AppButton";
+import { AcoustIDKeys, type AcoustIDModel } from "../AcoustIDKeys";
 import { GitHubTokenFormView } from "../tools/GitHubTokenFormView";
 import {
   completedInstallText,
@@ -14,7 +15,7 @@ import {
 import { SetupDirectoryStepBody } from "./SetupDirectoryFields";
 import { SetupFeedbackView } from "./SetupFeedbackView";
 import { SetupGenreCatalogView } from "./SetupGenreCatalogView";
-import { SetupAcoustIDView, SetupProvidersView } from "./SetupProvidersView";
+import { SetupProvidersView } from "./SetupProvidersView";
 import { SetupPublicationOptions } from "./SetupPublicationOptions";
 import { SetupSummaryView } from "./SetupSummaryView";
 import {
@@ -125,13 +126,7 @@ export type SetupScreenToolsStepView = {
 
 export type SetupScreenMetadataStepView = {
   providers: Omit<ComponentProps<typeof SetupProvidersView>, "acoustID">;
-  acoustID?: SetupStepSource<ComponentProps<typeof SetupAcoustIDView>>;
-  acoustIDCommands?: {
-    hasKey: boolean;
-    verified: boolean;
-    save: (draft: string) => boolean;
-    remove: () => void;
-  };
+  acoustID?: AcoustIDModel;
   invalidConfiguration?: boolean;
   error?: SetupStepError;
 };
@@ -527,7 +522,6 @@ function SetupTokenForm({
 function SetupMetadataStepBody({
   providers,
   acoustID,
-  acoustIDCommands,
   invalidConfiguration,
   error,
 }: SetupScreenMetadataStepView) {
@@ -543,13 +537,12 @@ function SetupMetadataStepBody({
             : providers.verificationError
         }
         acoustID={
-          acoustIDCommands ? (
-            <SetupAcoustIDDraft
+          acoustID ? (
+            <AcoustIDKeys
               locale={providers.locale}
-              {...acoustIDCommands}
+              model={acoustID}
+              disabled={providers.disabled}
             />
-          ) : acoustID ? (
-            <SetupAcoustIDOutlet source={acoustID} />
           ) : undefined
         }
       />
@@ -559,39 +552,6 @@ function SetupMetadataStepBody({
         </p>
       )}
     </>
-  );
-}
-
-function SetupAcoustIDDraft({
-  locale,
-  hasKey,
-  verified,
-  save,
-  remove,
-}: NonNullable<SetupScreenMetadataStepView["acoustIDCommands"]> & {
-  locale: SetupScreenViewProps["locale"];
-}) {
-  const [draft, setDraft] = useState("");
-  const [notice, setNotice] = useState<"saved" | "deleted">();
-  return (
-    <SetupAcoustIDView
-      locale={locale}
-      draft={draft}
-      hasKey={hasKey}
-      verified={verified}
-      notice={notice}
-      onDraftChange={setDraft}
-      onSave={() => {
-        if (!save(draft)) return;
-        setDraft("");
-        setNotice("saved");
-      }}
-      onDelete={() => {
-        remove();
-        setDraft("");
-        setNotice("deleted");
-      }}
-    />
   );
 }
 
@@ -631,7 +591,6 @@ const SetupToolsOutlet = createStepOutlet(SetupToolsStepBody);
 const SetupSummaryOutlet = createStepOutlet(SetupSummaryView);
 const SetupMetadataOutlet = createStepOutlet(SetupMetadataStepBody);
 const SetupGenreCatalogOutlet = createStepOutlet(SetupGenreCatalogView);
-const SetupAcoustIDOutlet = createStepOutlet(SetupAcoustIDView);
 const SetupOperationOutlet = createStepOutlet(OperationProgressView);
 
 /**

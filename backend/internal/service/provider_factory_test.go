@@ -47,24 +47,32 @@ type revisionedProviderFactoryStore struct {
 	revision string
 }
 
-func (s *revisionedProviderFactoryStore) SetOrDeleteAcoustIDCredential(_ context.Context, value *string, verified bool) error {
-	if value == nil {
-		delete(s.values, settings.AcoustIDApplicationKey)
-		delete(s.values, settings.AcoustIDApplicationKeyVerifiedKey)
-	} else {
-		s.values[settings.AcoustIDApplicationKey] = *value
-		if verified {
-			s.values[settings.AcoustIDApplicationKeyVerifiedKey] = "true"
-		} else {
-			delete(s.values, settings.AcoustIDApplicationKeyVerifiedKey)
-		}
-	}
+func (s *revisionedProviderFactoryStore) ReadAcoustIDCredentials(context.Context) (settings.AcoustIDCredentials, error) {
+	return settings.AcoustIDCredentials{
+		ApplicationKey: s.values[settings.AcoustIDApplicationKey],
+		UserKey:        s.values[settings.AcoustIDUserKey],
+		Verified:       s.values[settings.AcoustIDKeysVerifiedKey] == "true",
+		Revision:       s.revision,
+	}, nil
+}
+
+func (s *revisionedProviderFactoryStore) SaveAcoustIDCredentials(_ context.Context, _ string, applicationKey, userKey string) error {
+	s.values[settings.AcoustIDApplicationKey] = applicationKey
+	s.values[settings.AcoustIDUserKey] = userKey
+	s.values[settings.AcoustIDKeysVerifiedKey] = "true"
 	return nil
 }
 
-func (s *revisionedProviderFactoryStore) ReadAcoustIDCredential(_ context.Context) (string, bool, string, error) {
-	key, present := s.values[settings.AcoustIDApplicationKey]
-	return key, present, s.revision, nil
+func (s *revisionedProviderFactoryStore) DeleteAcoustIDApplicationKey(context.Context) error {
+	delete(s.values, settings.AcoustIDApplicationKey)
+	delete(s.values, settings.AcoustIDKeysVerifiedKey)
+	return nil
+}
+
+func (s *revisionedProviderFactoryStore) DeleteAcoustIDUserKey(context.Context) error {
+	delete(s.values, settings.AcoustIDUserKey)
+	delete(s.values, settings.AcoustIDKeysVerifiedKey)
+	return nil
 }
 
 type providerFactoryWaiter struct{ calls atomic.Int32 }
@@ -206,7 +214,7 @@ func TestProviderFactoryRejectsStaleAcoustIDRevision(t *testing.T) {
 	defer server.Close()
 
 	store := &revisionedProviderFactoryStore{
-		providerFactoryStore: &providerFactoryStore{values: map[string]string{settings.AcoustIDApplicationKey: "replacement-secret"}},
+		providerFactoryStore: &providerFactoryStore{values: map[string]string{settings.AcoustIDApplicationKey: "replacement-secret", settings.AcoustIDUserKey: "user-secret", settings.AcoustIDKeysVerifiedKey: "true"}},
 		revision:             "revision-after-replacement",
 	}
 	registry := settings.New(store, nil)

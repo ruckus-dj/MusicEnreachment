@@ -1,17 +1,13 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import {
-  type SettingsProvidersActions,
   SettingsProvidersSection,
-  type SettingsProvidersSnapshot,
+  type SettingsProvidersSectionProps,
 } from "../ui/features/settings/SettingsProvidersSection";
 
 const noop = () => {};
 
-const actions: SettingsProvidersActions = {
-  onAcoustIDApplicationKeyChange: noop,
-  onSaveAcoustIDApplicationKey: noop,
-  onDeleteAcoustIDApplicationKey: noop,
+const actions: SettingsProvidersSectionProps["actions"] = {
   onMusicBrainzModeChange: noop,
   onMusicBrainzBaseURLChange: noop,
   onMusicBrainzThrottleChange: noop,
@@ -20,10 +16,14 @@ const actions: SettingsProvidersActions = {
   onSaveAndCheckMusicBrainz: noop,
 };
 
-function snapshot(): SettingsProvidersSnapshot {
+function snapshot(): SettingsProvidersSectionProps["snapshot"] {
   return {
     busy: false,
-    acoustID: { applicationKey: "", hasKey: false },
+    acoustID: {
+      hasApplication: false,
+      hasUser: false,
+      write: () => "failed",
+    },
     musicBrainz: {
       mode: "self-hosted",
       baseURL: "https://mb.example.org",

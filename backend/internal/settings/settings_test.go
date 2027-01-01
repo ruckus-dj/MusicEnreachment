@@ -2,6 +2,7 @@ package settings_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"maps"
@@ -76,13 +77,25 @@ type memoryStore struct {
 
 func (m *memoryStore) GetRuntimeSettingsValues(context.Context) (settings.RuntimeSettingsValues, error) {
 	values := maps.Clone(m.data)
-	_, hasAcoustID := values[settings.AcoustIDApplicationKey]
-	verified := values[settings.AcoustIDApplicationKeyVerifiedKey] == "true"
+	credentials := settings.AcoustIDCredentials{
+		ApplicationKey: values[settings.AcoustIDApplicationKey],
+		UserKey:        values[settings.AcoustIDUserKey],
+		Revision:       values[settings.AcoustIDConfigIdentityKey],
+		Verified:       values[settings.AcoustIDKeysVerifiedKey] == "true",
+	}
 	_, hasGitHub := values[settings.GitHubTokenKey]
 	delete(values, settings.AcoustIDApplicationKey)
-	delete(values, settings.AcoustIDApplicationKeyVerifiedKey)
+	delete(values, settings.AcoustIDUserKey)
+	delete(values, settings.AcoustIDKeysVerifiedKey)
+	delete(values, settings.AcoustIDConfigIdentityKey)
 	delete(values, settings.GitHubTokenKey)
-	return settings.RuntimeSettingsValues{Values: values, HasAcoustIDApplicationKey: hasAcoustID, AcoustIDApplicationKeyVerified: verified, HasGitHubToken: hasGitHub}, nil
+	return settings.RuntimeSettingsValues{
+		Values:                    values,
+		HasAcoustIDApplicationKey: credentials.ApplicationKey != "",
+		HasAcoustIDUserKey:        credentials.UserKey != "",
+		AcoustIDKeysVerified:      credentials.Ready(),
+		HasGitHubToken:            hasGitHub,
+	}, nil
 }
 
 type recordingStore struct {
@@ -202,12 +215,33 @@ func newMemoryStore() *memoryStore {
 	return &memoryStore{data: make(map[string]string)}
 }
 
+func TestAcoustIDCredentialsReadinessAndJSON(t *testing.T) {
+	c := settings.AcoustIDCredentials{ApplicationKey: "client-secret", UserKey: "user-secret", Revision: "revision", Verified: true}
+	if !c.Ready() {
+		t.Fatal("verified pair with a revision must be ready")
+	}
+	data, err := json.Marshal(c)
+	if err != nil || strings.Contains(string(data), "secret") {
+		t.Fatal("credentials must serialize without either key")
+	}
+	for _, incomplete := range []settings.AcoustIDCredentials{
+		{ApplicationKey: c.ApplicationKey, UserKey: c.UserKey, Revision: c.Revision},
+		{ApplicationKey: c.ApplicationKey, UserKey: c.UserKey, Verified: true},
+		{ApplicationKey: c.ApplicationKey, Revision: c.Revision, Verified: true},
+		{UserKey: c.UserKey, Revision: c.Revision, Verified: true},
+	} {
+		if incomplete.Ready() {
+			t.Fatal("incomplete credentials reported as ready")
+		}
+	}
+}
+
 func TestAcoustIDCredentialRequiresAtomicStorage(t *testing.T) {
 	ctx := context.Background()
 	store := newMemoryStore()
 	store.data[settings.AcoustIDApplicationKey] = "existing-secret"
 	registry := settings.New(store, nil)
-	if err := registry.SetAcoustIDApplicationKey(ctx, "replacement-secret"); err == nil {
+	if err := registry.SaveAcoustIDCredentials(ctx, "", "replacement-secret", "user-secret"); err == nil {
 		t.Fatal("credential write accepted storage without atomic revision support")
 	}
 	if err := registry.DeleteAcoustIDApplicationKey(ctx); err == nil {
@@ -216,9 +250,11 @@ func TestAcoustIDCredentialRequiresAtomicStorage(t *testing.T) {
 	if store.data[settings.AcoustIDApplicationKey] != "existing-secret" {
 		t.Fatal("unsupported credential storage was mutated")
 	}
-	key, present, revision, err := registry.ReadAcoustIDCredential(ctx)
-	if err == nil || key != "" || present || revision != "" {
-		t.Fatalf("unsupported credential storage returned credential data: present=%t revision=%q err=%v", present, revision, err)
+	if err := registry.DeleteAcoustIDUserKey(ctx); err == nil {
+		t.Fatal("user key deletion accepted storage without atomic revision support")
+	}
+	if got, err := registry.ReadAcoustIDCredentials(ctx); err == nil || got != (settings.AcoustIDCredentials{}) {
+		t.Fatal("unsupported credential storage returned credential data")
 	}
 }
 

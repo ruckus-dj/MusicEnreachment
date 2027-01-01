@@ -49,6 +49,9 @@ func (r *SettingsRepository) GetPublicationPlanningValues(ctx context.Context) (
 }
 
 func (r *SettingsRepository) Get(ctx context.Context, name string) (string, bool, error) {
+	if name == appsettings.AcoustIDApplicationKey || name == appsettings.AcoustIDUserKey {
+		return "", false, fmt.Errorf("AcoustID credentials require an exact configuration snapshot")
+	}
 	if isMusicBrainzSecretSetting(name) {
 		return "", false, fmt.Errorf("MusicBrainz credentials require an exact configuration snapshot")
 	}
@@ -68,6 +71,9 @@ func (r *SettingsRepository) Set(ctx context.Context, name, value string) error 
 }
 
 func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
+	if isAcoustIDConfigSetting(name) {
+		return fmt.Errorf("AcoustID configuration requires the dedicated update")
+	}
 	if isMusicBrainzConfigSetting(name) {
 		return fmt.Errorf("MusicBrainz configuration must be updated as a group")
 	}
@@ -99,104 +105,157 @@ func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-// SetOrDeleteAcoustIDCredential atomically updates the write-only credential,
-// its verification proof, its opaque configuration identity, and the fixed
-// AcoustID source registration. An unchanged key that is already fenced keeps
-// its revision while an explicit successful probe can still establish proof.
-func (r *SettingsRepository) SetOrDeleteAcoustIDCredential(ctx context.Context, value *string, verified bool) error {
-	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+const legacyAcoustIDProof = "acoustid_application_key_verified"
+
+func isAcoustIDConfigSetting(name string) bool {
+	switch name {
+	case appsettings.AcoustIDApplicationKey, appsettings.AcoustIDUserKey, appsettings.AcoustIDKeysVerifiedKey,
+		appsettings.AcoustIDConfigIdentityKey, legacyAcoustIDProof:
+		return true
+	}
+	return false
+}
+
+func (r *SettingsRepository) ReadAcoustIDCredentials(ctx context.Context) (appsettings.AcoustIDCredentials, error) {
+	var credentials appsettings.AcoustIDCredentials
+	err := r.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
+			return fmt.Errorf("lock AcoustID credential snapshot: %w", err)
+		}
+		var err error
+		credentials, err = readAcoustIDCredentials(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return appsettings.AcoustIDCredentials{}, err
+	}
+	return credentials, nil
+}
+
+func readAcoustIDCredentials(ctx context.Context, tx bun.Tx) (appsettings.AcoustIDCredentials, error) {
+	var c appsettings.AcoustIDCredentials
+	var rows []AppSetting
+	if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{
+		appsettings.AcoustIDApplicationKey, appsettings.AcoustIDUserKey,
+		appsettings.AcoustIDKeysVerifiedKey, appsettings.AcoustIDConfigIdentityKey,
+	})).Scan(ctx); err != nil {
+		return c, fmt.Errorf("read AcoustID credential snapshot: %w", err)
+	}
+	for _, row := range rows {
+		switch row.Name {
+		case appsettings.AcoustIDApplicationKey:
+			c.ApplicationKey = row.Value
+		case appsettings.AcoustIDUserKey:
+			c.UserKey = row.Value
+		case appsettings.AcoustIDKeysVerifiedKey:
+			c.Verified = row.Value == "true"
+		case appsettings.AcoustIDConfigIdentityKey:
+			c.Revision = row.Value
+		}
+	}
+	return c, nil
+}
+
+// Callers hold the configuration lock when admission must stay fenced.
+// Keep the revision even after deletion so a stale probe cannot recreate a key.
+func readAcoustIDReadiness(ctx context.Context, tx bun.Tx) (configured bool, revision string, err error) {
+	err = tx.NewRaw(`SELECT
+		count(*) FILTER (WHERE setting_name IN (?, ?) AND `+acoustIDKeyPresentSQL+`) = 2
+			AND count(*) FILTER (WHERE setting_name = ? AND setting_value = 'true') = 1,
+		coalesce(max(setting_value) FILTER (WHERE setting_name = ?), '')
+		FROM app_setting WHERE setting_name IN (?, ?, ?, ?)`,
+		appsettings.AcoustIDApplicationKey, appsettings.AcoustIDUserKey, appsettings.AcoustIDKeysVerifiedKey, appsettings.AcoustIDConfigIdentityKey,
+		appsettings.AcoustIDApplicationKey, appsettings.AcoustIDUserKey, appsettings.AcoustIDKeysVerifiedKey, appsettings.AcoustIDConfigIdentityKey,
+	).Scan(ctx, &configured, &revision)
+	if err != nil {
+		return false, "", fmt.Errorf("read AcoustID readiness: %w", err)
+	}
+	return configured && strings.TrimSpace(revision) != "", revision, nil
+}
+
+const acoustIDKeyPresentSQL = `octet_length(setting_value) BETWEEN 1 AND 4096 AND setting_value ~ '[^[:space:]]'`
+
+func (r *SettingsRepository) SaveAcoustIDCredentials(ctx context.Context, expectedRevision, applicationKey, userKey string) error {
+	next := appsettings.AcoustIDCredentials{ApplicationKey: applicationKey, UserKey: userKey}
+	if !next.ValidKeys() {
+		return fmt.Errorf("invalid AcoustID credentials")
+	}
+	return r.changeAcoustIDConfiguration(ctx, func(ctx context.Context, tx bun.Tx) (bool, error) {
+		current, err := readAcoustIDCredentials(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		if current.Revision != expectedRevision {
+			return false, appsettings.ErrAcoustIDConfigurationChanged
+		}
+		if (strings.TrimSpace(current.ApplicationKey) != "" || strings.TrimSpace(current.UserKey) != "") &&
+			current.ApplicationKey != applicationKey && current.UserKey != userKey {
+			return false, fmt.Errorf("change one AcoustID key at a time")
+		}
+		identity, parseErr := uuid.Parse(current.Revision)
+		rotate := parseErr != nil || identity == uuid.Nil || identity.String() != current.Revision ||
+			current.ApplicationKey != applicationKey || current.UserKey != userKey
+		if !rotate && current.Verified {
+			return false, nil
+		}
+		// Bind secrets directly through database/sql so Bun never interpolates
+		// their values into query text. Never propagate driver details here.
+		if _, err := tx.Tx.ExecContext(ctx, `INSERT INTO app_setting(setting_name, setting_value)
+			VALUES ($1, $2), ($3, $4), ($5, 'true')
+			ON CONFLICT (setting_name) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = now()
+			WHERE app_setting.setting_value IS DISTINCT FROM EXCLUDED.setting_value`,
+			appsettings.AcoustIDApplicationKey, applicationKey, appsettings.AcoustIDUserKey, userKey, appsettings.AcoustIDKeysVerifiedKey); err != nil {
+			return false, fmt.Errorf("save AcoustID credentials")
+		}
+		return rotate, nil
+	})
+}
+
+func (r *SettingsRepository) DeleteAcoustIDApplicationKey(ctx context.Context) error {
+	return r.deleteAcoustIDKey(ctx, appsettings.AcoustIDApplicationKey)
+}
+
+func (r *SettingsRepository) DeleteAcoustIDUserKey(ctx context.Context) error {
+	return r.deleteAcoustIDKey(ctx, appsettings.AcoustIDUserKey)
+}
+
+func (r *SettingsRepository) deleteAcoustIDKey(ctx context.Context, name string) error {
+	return r.changeAcoustIDConfiguration(ctx, func(ctx context.Context, tx bun.Tx) (bool, error) {
+		result, err := tx.NewRaw(`DELETE FROM app_setting WHERE setting_name IN (?, ?)`, name, appsettings.AcoustIDKeysVerifiedKey).Exec(ctx)
+		if err != nil {
+			return false, fmt.Errorf("delete AcoustID credential")
+		}
+		count, err := result.RowsAffected()
+		return count > 0, err
+	})
+}
+
+// The callback runs after the lock wait and reports whether to rotate the fence.
+func (r *SettingsRepository) changeAcoustIDConfiguration(ctx context.Context, change func(context.Context, bun.Tx) (bool, error)) error {
+	return r.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(?))", "acoustid-config"); err != nil {
 			return fmt.Errorf("lock AcoustID configuration: %w", err)
 		}
-		var current string
-		err := tx.NewRaw("SELECT setting_value FROM app_setting WHERE setting_name = ?", "acoustid_application_key").Scan(ctx, &current)
-		present := err == nil
-		if err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("read AcoustID application key: %w", err)
-		}
-		changed := value == nil && present || value != nil && (!present || current != *value)
-		if !changed && value == nil {
-			return nil
-		}
-		var priorRevision string
-		if !changed {
-			err := tx.NewRaw("SELECT setting_value FROM app_setting WHERE setting_name = ?", "internal_acoustid_config_identity").Scan(ctx, &priorRevision)
-			if err != nil && err != sql.ErrNoRows {
-				return fmt.Errorf("read AcoustID configuration identity: %w", err)
-			}
-			if priorRevision != "" {
-				if parsed, parseErr := uuid.Parse(priorRevision); parseErr == nil && parsed != uuid.Nil && parsed.String() == priorRevision {
-					if verified {
-						if err := setAcoustIDVerification(ctx, tx, true); err != nil {
-							return err
-						}
-					}
-					return nil
-				}
-			}
-		}
-		if value == nil {
-			if _, err := tx.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", "acoustid_application_key").Exec(ctx); err != nil {
-				return fmt.Errorf("delete AcoustID application key: %w", err)
-			}
-		} else if _, err := tx.NewInsert().Model(&AppSetting{Name: "acoustid_application_key", Value: *value}).
-			On("CONFLICT (setting_name) DO UPDATE").
-			Set("setting_value = EXCLUDED.setting_value").Set("updated_at = now()").Exec(ctx); err != nil {
-			return fmt.Errorf("set AcoustID application key: %w", err)
-		}
-		if err := setAcoustIDVerification(ctx, tx, value != nil && verified); err != nil {
+		rotate, err := change(ctx, tx)
+		if err != nil {
 			return err
 		}
-		revision := uuid.NewString()
-		if _, err := tx.NewInsert().Model(&AppSetting{Name: "internal_acoustid_config_identity", Value: revision}).
+		if _, err := tx.NewRaw(`DELETE FROM app_setting WHERE setting_name = ?`, legacyAcoustIDProof).Exec(ctx); err != nil {
+			return fmt.Errorf("clear obsolete AcoustID verification: %w", err)
+		}
+		if !rotate {
+			return nil
+		}
+		if _, err := tx.NewInsert().Model(&AppSetting{Name: appsettings.AcoustIDConfigIdentityKey, Value: uuid.NewString()}).
 			On("CONFLICT (setting_name) DO UPDATE").
 			Set("setting_value = EXCLUDED.setting_value").Set("updated_at = now()").Exec(ctx); err != nil {
 			return fmt.Errorf("advance AcoustID configuration identity: %w", err)
 		}
-		if err := syncAcoustIDProviderSource(ctx, tx, revision); err != nil {
+		if _, err := ensureAcoustIDProviderSource(ctx, tx); err != nil {
 			return fmt.Errorf("synchronize AcoustID provider source: %w", err)
 		}
 		return nil
 	})
-}
-
-func setAcoustIDVerification(ctx context.Context, tx bun.Tx, verified bool) error {
-	if !verified {
-		if _, err := tx.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", appsettings.AcoustIDApplicationKeyVerifiedKey).Exec(ctx); err != nil {
-			return fmt.Errorf("delete AcoustID application key verification: %w", err)
-		}
-		return nil
-	}
-	if _, err := tx.NewInsert().Model(&AppSetting{Name: appsettings.AcoustIDApplicationKeyVerifiedKey, Value: "true"}).
-		On("CONFLICT (setting_name) DO UPDATE").
-		Set("setting_value = EXCLUDED.setting_value").Set("updated_at = now()").Exec(ctx); err != nil {
-		return fmt.Errorf("set AcoustID application key verification: %w", err)
-	}
-	return nil
-}
-
-// ReadAcoustIDCredential reads key presence, secret, and revision under the same
-// advisory lock used by credential mutations.
-func (r *SettingsRepository) ReadAcoustIDCredential(ctx context.Context) (string, bool, string, error) {
-	var key, revision string
-	var present bool
-	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
-			return fmt.Errorf("lock AcoustID credential snapshot: %w", err)
-		}
-		values := make(map[string]string, 2)
-		var rows []AppSetting
-		if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{"acoustid_application_key", "internal_acoustid_config_identity"})).Scan(ctx); err != nil {
-			return fmt.Errorf("read AcoustID credential snapshot: %w", err)
-		}
-		for _, row := range rows {
-			values[row.Name] = row.Value
-		}
-		key, present = values["acoustid_application_key"]
-		revision = values["internal_acoustid_config_identity"]
-		return nil
-	})
-	return key, present, revision, err
 }
 
 func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]string) error {
@@ -204,6 +263,9 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 		return nil
 	}
 	for name := range values {
+		if isAcoustIDConfigSetting(name) {
+			return fmt.Errorf("AcoustID configuration requires the dedicated update")
+		}
 		if isMusicBrainzSecretSetting(name) {
 			return fmt.Errorf("MusicBrainz credentials require the dedicated update")
 		}
@@ -611,9 +673,10 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 			Value string `bun:"setting_value"`
 		}
 		if err := tx.NewRaw(`SELECT setting_name,
-			CASE WHEN setting_name IN (?, ?, ?, ?) THEN '' ELSE setting_value END AS setting_value
+			CASE WHEN setting_name IN (?, ?) THEN CASE WHEN `+acoustIDKeyPresentSQL+` THEN 'present' ELSE '' END
+				WHEN setting_name IN (?, ?, ?) THEN '' ELSE setting_value END AS setting_value
 			FROM app_setting
-			WHERE setting_name IN (?)`, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey, appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
+			WHERE setting_name IN (?)`, appsettings.AcoustIDApplicationKey, appsettings.AcoustIDUserKey, appsettings.GitHubTokenKey, appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
 			bun.List([]string{
 				appsettings.ToolsDirectoryKey, appsettings.WorkDirectoryKey, appsettings.OutputDirectoryKey,
 				appsettings.OutputCaseSensitiveKey, appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey,
@@ -622,18 +685,23 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				appsettings.MusicBrainzSelfHostedThrottleKey, appsettings.MusicBrainzSelfHostedDelayKey, appsettings.MusicBrainzMetadataTTLHoursKey,
 				appsettings.LRCLIBEnabledKey, appsettings.MediaPolicyKey, appsettings.LogLevelKey, appsettings.ActiveFFmpegInstallationKey, appsettings.ActiveFPCalcInstallationKey,
 				appsettings.SourceFileConcurrencyKey, appsettings.MatchingPairThresholdKey, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey,
-				appsettings.AcoustIDApplicationKeyVerifiedKey,
+				appsettings.AcoustIDUserKey, appsettings.AcoustIDKeysVerifiedKey, appsettings.AcoustIDConfigIdentityKey,
 				appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
 			})).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("read runtime settings snapshot: %w", err)
 		}
+		var hasRevision bool
 		snapshot.Values = make(map[string]string, len(rows))
 		for _, row := range rows {
 			switch row.Name {
 			case appsettings.AcoustIDApplicationKey:
-				snapshot.HasAcoustIDApplicationKey = true
-			case appsettings.AcoustIDApplicationKeyVerifiedKey:
-				snapshot.AcoustIDApplicationKeyVerified = row.Value == "true"
+				snapshot.HasAcoustIDApplicationKey = row.Value == "present"
+			case appsettings.AcoustIDUserKey:
+				snapshot.HasAcoustIDUserKey = row.Value == "present"
+			case appsettings.AcoustIDConfigIdentityKey:
+				hasRevision = strings.TrimSpace(row.Value) != ""
+			case appsettings.AcoustIDKeysVerifiedKey:
+				snapshot.AcoustIDKeysVerified = row.Value == "true"
 			case appsettings.GitHubTokenKey:
 				snapshot.HasGitHubToken = true
 			case appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey:
@@ -642,6 +710,7 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				snapshot.Values[row.Name] = row.Value
 			}
 		}
+		snapshot.AcoustIDKeysVerified = snapshot.AcoustIDKeysVerified && hasRevision && snapshot.HasAcoustIDApplicationKey && snapshot.HasAcoustIDUserKey
 		return nil
 	})
 	return snapshot, err
@@ -749,11 +818,6 @@ func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
 func invalidateMusicBrainzSourceEvidence(ctx context.Context, tx bun.Tx, sourceID uuid.UUID) error {
 	_, err := tx.ExecContext(ctx, `UPDATE musicbrainz_evidence_revision SET `+invalidateMusicBrainzEvidenceSet+`
 		WHERE provider_source_id=?`, sourceID)
-	return err
-}
-
-func syncAcoustIDProviderSource(ctx context.Context, tx bun.Tx, _ string) error {
-	_, err := ensureAcoustIDProviderSource(ctx, tx)
 	return err
 }
 
@@ -1341,6 +1405,9 @@ func (r *SettingsRepository) setSetupMusicBrainzConfig(ctx context.Context, mode
 
 // SetIfAbsent atomically writes a setting once and returns its persisted value.
 func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string) (string, error) {
+	if isAcoustIDConfigSetting(name) {
+		return "", fmt.Errorf("AcoustID configuration requires the dedicated update")
+	}
 	if isMusicBrainzConfigSetting(name) {
 		return "", fmt.Errorf("MusicBrainz configuration must be updated as a group")
 	}

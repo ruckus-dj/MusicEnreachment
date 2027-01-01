@@ -83,6 +83,7 @@ const settings = {
     output_case_sensitive: true,
     output_unicode_normalization: "none",
     has_acoustid_application_key: false,
+    has_acoustid_user_key: false,
     has_github_token: false,
   },
 };
@@ -402,7 +403,10 @@ describe("SettingsScreen", () => {
   it("keeps rejected provider drafts and clears an accepted AcoustID key even if refresh fails", async () => {
     let acceptKey = false;
     const write = vi.fn(async ({ request }: { request: Request }) => {
-      expect(await request.json()).toEqual({ key: "write-only-key" });
+      expect(await request.json()).toEqual({
+        application_key: "write-only-key",
+        user_key: "personal-key",
+      });
       return acceptKey
         ? new HttpResponse(null, { status: 204 })
         : new HttpResponse(null, { status: 500 });
@@ -413,7 +417,7 @@ describe("SettingsScreen", () => {
         HttpResponse.json({}, { status: 503 }),
       ),
       http.put("/api/settings/lrclib", rejectLyrics),
-      http.put("/api/settings/acoustid/application-key", write),
+      http.put("/api/settings/acoustid/keys", write),
     );
 
     renderSettings();
@@ -432,15 +436,20 @@ describe("SettingsScreen", () => {
     );
     const key = screen.getByLabelText("Ключ приложения AcoustID");
     const save = screen.getByRole("button", {
-      name: "Сохранить ключ AcoustID",
+      name: "Сохранить ключи AcoustID",
     });
+    const user = screen.getByLabelText("Личный ключ AcoustID");
     fireEvent.change(key, { target: { value: "write-only-key" } });
+    expect(save).toBeDisabled();
+    fireEvent.keyDown(key, { key: "Enter" });
+    fireEvent.change(user, { target: { value: "personal-key" } });
     fireEvent.click(save);
     await waitFor(() => {
       expect(write).toHaveBeenCalledTimes(1);
       expect(save).toBeEnabled();
     });
     expect(key).toHaveValue("write-only-key");
+    expect(user).toHaveValue("personal-key");
 
     acceptKey = true;
     const refresh = vi.fn(() => new HttpResponse(null, { status: 500 }));
@@ -448,6 +457,7 @@ describe("SettingsScreen", () => {
     fireEvent.click(save);
     await waitFor(() => {
       expect(key).toHaveValue("");
+      expect(user).toHaveValue("");
       expect(refresh).toHaveBeenCalledTimes(1);
     });
   });

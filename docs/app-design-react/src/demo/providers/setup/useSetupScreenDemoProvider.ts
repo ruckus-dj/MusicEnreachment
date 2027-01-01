@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { acoustIDStatus } from "../../../ui/features/AcoustIDKeys";
 import type {
   SetupManagedToolCard,
   SetupWorkflowViewProps,
@@ -14,6 +15,7 @@ import {
   browseDemoDirectory,
   demoDirectoryStart,
 } from "../../fixtures/directoryBrowseDemo";
+import { acoustIDDemo } from "../acoustIDDemo";
 import { useI18n } from "../demoPreferences";
 import {
   isValidMusicBrainzConfiguration,
@@ -108,19 +110,7 @@ export function useSetupScreenDemoProvider({
   const latestSettings = useRef(settings);
   latestSettings.current = settings;
   const update = (values: Partial<DemoSettings>) =>
-    onSettings(
-      values.hasAcoustIDApplicationKey === undefined
-        ? { ...settings, ...values }
-        : {
-            ...settings,
-            ...values,
-            // A direct key replacement keeps the tick only when the caller
-            // also records the mocked API check.
-            acoustIDVerified:
-              values.acoustIDVerified === true &&
-              values.hasAcoustIDApplicationKey === true,
-          },
-    );
+    onSettings({ ...settings, ...values });
   const toolSelection = settings.selectedRelease ?? {};
   const installations = settings.installations ?? [];
   const unmanagedToolFiles =
@@ -587,28 +577,9 @@ export function useSetupScreenDemoProvider({
           },
         },
         invalidConfiguration: musicBrainzInvalid,
-        acoustIDCommands: platformMismatch
+        acoustID: platformMismatch
           ? undefined
-          : {
-              hasKey: settings.hasAcoustIDApplicationKey ?? false,
-              verified:
-                settings.hasAcoustIDApplicationKey === true &&
-                settings.acoustIDVerified === true,
-              save: (draft) => {
-                if (!draft) return false;
-                // The prototype stands in for a successful write-only API check.
-                update({
-                  hasAcoustIDApplicationKey: true,
-                  acoustIDVerified: true,
-                });
-                return true;
-              },
-              remove: () =>
-                update({
-                  hasAcoustIDApplicationKey: false,
-                  acoustIDVerified: false,
-                }),
-            },
+          : acoustIDDemo(settings, onSettings),
       },
       genres: {
         locale,
@@ -642,7 +613,11 @@ export function useSetupScreenDemoProvider({
       },
       metadata: {
         lrclibEnabled: settings.lrclibEnabled ?? true,
-        hasAcoustIdKey: settings.hasAcoustIDApplicationKey ?? false,
+        acoustID: acoustIDStatus(
+          settings.hasAcoustIDApplicationKey,
+          settings.hasAcoustIDUserKey,
+          settings.acoustIDKeysVerified,
+        ),
         musicbrainz: {
           verified: providerVerified,
           endpoint:

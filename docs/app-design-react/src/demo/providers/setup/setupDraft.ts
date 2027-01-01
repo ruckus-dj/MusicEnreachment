@@ -23,8 +23,8 @@ export type SetupSettingsDraft = {
   musicBrainzVerifiedFingerprint?: string;
   lrclibEnabled?: boolean;
   hasAcoustIDApplicationKey?: boolean;
-  /** Mocked successful AcoustID API check for the saved key. */
-  acoustIDVerified?: boolean;
+  hasAcoustIDUserKey?: boolean;
+  acoustIDKeysVerified?: boolean;
   selectedRelease?: Partial<Record<ManagedToolPackage, string>>;
   setupVerified?: Partial<Record<ManagedToolPackage, string>>;
   setupFailures?: Partial<Record<ManagedToolPackage, string>>;
@@ -130,7 +130,7 @@ function sanitizeSettings(settings: SetupSettingsDraft): SetupSettingsDraft {
   const {
     musicBrainzURL,
     musicBrainzVerifiedFingerprint,
-    acoustIDVerified,
+    acoustIDKeysVerified,
     hasAcoustIDApplicationKey,
     ...rest
   } = settings;
@@ -145,8 +145,9 @@ function sanitizeSettings(settings: SetupSettingsDraft): SetupSettingsDraft {
     ...(hasAcoustIDApplicationKey !== undefined && {
       hasAcoustIDApplicationKey,
     }),
-    ...(acoustIDVerified === true &&
-      hasAcoustIDApplicationKey === true && { acoustIDVerified: true }),
+    ...(acoustIDKeysVerified === true &&
+      hasAcoustIDApplicationKey === true &&
+      settings.hasAcoustIDUserKey === true && { acoustIDKeysVerified: true }),
     ...(safeURL !== undefined && { musicBrainzURL: safeURL }),
     ...(fingerprint !== undefined && {
       musicBrainzVerifiedFingerprint: fingerprint,
@@ -185,7 +186,8 @@ export function setupSettingsDraft(settings: DemoSettings): SetupSettingsDraft {
     musicBrainzVerifiedFingerprint: settings.musicBrainzVerifiedFingerprint,
     lrclibEnabled: settings.lrclibEnabled,
     hasAcoustIDApplicationKey: settings.hasAcoustIDApplicationKey,
-    acoustIDVerified: settings.acoustIDVerified,
+    hasAcoustIDUserKey: settings.hasAcoustIDUserKey,
+    acoustIDKeysVerified: settings.acoustIDKeysVerified,
     ...(settings.selectedRelease && {
       selectedRelease: { ...settings.selectedRelease },
     }),
@@ -347,8 +349,10 @@ function parseSettings(value: unknown): SetupSettingsDraft | undefined {
     settings.lrclibEnabled = value.lrclibEnabled;
   if (typeof value.hasAcoustIDApplicationKey === "boolean")
     settings.hasAcoustIDApplicationKey = value.hasAcoustIDApplicationKey;
-  if (typeof value.acoustIDVerified === "boolean")
-    settings.acoustIDVerified = value.acoustIDVerified;
+  if (typeof value.hasAcoustIDUserKey === "boolean")
+    settings.hasAcoustIDUserKey = value.hasAcoustIDUserKey;
+  if (typeof value.acoustIDKeysVerified === "boolean")
+    settings.acoustIDKeysVerified = value.acoustIDKeysVerified;
   const selectedRelease = stringRecord(value.selectedRelease);
   if (selectedRelease) settings.selectedRelease = selectedRelease;
   const setupVerified = stringRecord(value.setupVerified);

@@ -1,5 +1,6 @@
 import { AppButton } from "../../components/AppButton";
 import { AppSwitch } from "../../components/AppSwitch";
+import { AcoustIDKeys, type AcoustIDModel } from "../AcoustIDKeys";
 import {
   MusicBrainzBasicAuthFields,
   type MusicBrainzBasicAuthProps,
@@ -12,12 +13,6 @@ const english = {
     "Each category has its own order. Changes save automatically for new matches. To update existing albums, preview and confirm catalogue priorities separately.",
   modeHelp:
     "Valid mode changes save automatically. Save and check a new self-hosted server first.",
-  acoustIDTitle: "AcoustID",
-  acoustIDKey: "AcoustID application key",
-  keySaved: "The key is saved. Its value cannot be read from settings.",
-  keyMissing: "No key is set; AcoustID lookup is unavailable.",
-  saveAcoustIDKey: "Save AcoustID key",
-  deleteAcoustIDKey: "Delete AcoustID key",
   musicBrainzTitle: "MusicBrainz",
   searchTitle: "Repeat catalog searches",
   searchHelp:
@@ -63,12 +58,6 @@ const russian: SettingsProvidersCopy = {
     "В каждой категории свой порядок. Изменения автоматически сохраняются для новых сопоставлений. Чтобы применить приоритеты каталогов к существующим альбомам, отдельно просмотрите и подтвердите изменения.",
   modeHelp:
     "Допустимый режим сохраняется автоматически. Новый собственный сервер сначала сохраните и проверьте.",
-  acoustIDTitle: "AcoustID",
-  acoustIDKey: "Ключ приложения AcoustID",
-  keySaved: "Ключ сохранён. Его значение нельзя прочитать из настроек.",
-  keyMissing: "Ключ не задан; поиск AcoustID недоступен.",
-  saveAcoustIDKey: "Сохранить ключ AcoustID",
-  deleteAcoustIDKey: "Удалить ключ AcoustID",
   musicBrainzTitle: "MusicBrainz",
   searchTitle: "Повторный поиск по каталогам",
   searchHelp:
@@ -109,9 +98,9 @@ const russian: SettingsProvidersCopy = {
 
 type SettingsProvidersLocale = "en" | "ru";
 
-export type MusicBrainzMode = "public" | "self-hosted";
+type MusicBrainzMode = "public" | "self-hosted";
 
-export interface SettingsProvidersErrors {
+interface SettingsProvidersErrors {
   musicBrainzMode?: boolean;
   musicBrainzBaseURL?: boolean;
   musicBrainzDelaySeconds?: boolean;
@@ -125,7 +114,7 @@ export function searchIntervalHours(value: string) {
     : undefined;
 }
 
-export interface SettingsProvidersSnapshot {
+interface SettingsProvidersSnapshot {
   searchIntervals?: {
     retry?: () => void;
     rows: {
@@ -137,11 +126,7 @@ export interface SettingsProvidersSnapshot {
     }[];
   };
   busy: boolean;
-  acoustID: {
-    /** Write-only draft. A saved key is never read back into this value. */
-    applicationKey: string;
-    hasKey: boolean;
-  };
+  acoustID: AcoustIDModel;
   musicBrainz: {
     mode: MusicBrainzMode | "";
     /** Raw draft text, saved with the explicit check action. */
@@ -163,10 +148,7 @@ export interface SettingsProvidersSnapshot {
   errors?: SettingsProvidersErrors;
 }
 
-export interface SettingsProvidersActions {
-  onAcoustIDApplicationKeyChange: (value: string) => void;
-  onSaveAcoustIDApplicationKey: () => void;
-  onDeleteAcoustIDApplicationKey: () => void;
+interface SettingsProvidersActions {
   onMusicBrainzModeChange: (mode: MusicBrainzMode) => void;
   onMusicBrainzBaseURLChange: (value: string) => void;
   onMusicBrainzThrottleChange: (enabled: boolean) => void;
@@ -175,7 +157,7 @@ export interface SettingsProvidersActions {
   onSaveAndCheckMusicBrainz: () => void;
 }
 
-interface SettingsProvidersSectionProps {
+export interface SettingsProvidersSectionProps {
   locale: SettingsProvidersLocale;
   snapshot: SettingsProvidersSnapshot;
   actions: SettingsProvidersActions;
@@ -187,8 +169,6 @@ const messages: Record<SettingsProvidersLocale, SettingsProvidersCopy> = {
 };
 
 const fieldIds = {
-  acoustIDApplicationKey: "settings-acoustid-key",
-  acoustIDApplicationKeyHelp: "settings-acoustid-key-help",
   musicBrainzMode: "settings-musicBrainzMode",
   musicBrainzModeError: "settings-musicBrainzMode-error",
   musicBrainzBaseURL: "settings-musicBrainzURL",
@@ -251,50 +231,13 @@ export function SettingsProvidersSection({
       </div>
 
       <ProviderOrder locale={locale} model={snapshot.order} />
-      <section
-        aria-labelledby="settings-acoustid-title"
-        className={styles.group}
-      >
-        <h3 id="settings-acoustid-title" className={styles.groupHeading}>
-          {copy.acoustIDTitle}
-        </h3>
-        <div className={styles.field}>
-          <label htmlFor={fieldIds.acoustIDApplicationKey}>
-            {copy.acoustIDKey}
-          </label>
-          <input
-            id={fieldIds.acoustIDApplicationKey}
-            type="password"
-            autoComplete="new-password"
-            maxLength={4096}
-            value={acoustID.applicationKey}
-            onChange={(event) =>
-              actions.onAcoustIDApplicationKeyChange(event.currentTarget.value)
-            }
-            aria-describedby={fieldIds.acoustIDApplicationKeyHelp}
-            className={styles.input}
-          />
-        </div>
-        <p id={fieldIds.acoustIDApplicationKeyHelp} className={styles.help}>
-          {acoustID.hasKey ? copy.keySaved : copy.keyMissing}
-        </p>
-        <div className={styles.actions}>
-          <AppButton
-            isDisabled={snapshot.busy || acoustID.applicationKey.length === 0}
-            onPress={actions.onSaveAcoustIDApplicationKey}
-          >
-            {copy.saveAcoustIDKey}
-          </AppButton>
-          {acoustID.hasKey && (
-            <AppButton
-              isDisabled={snapshot.busy}
-              onPress={actions.onDeleteAcoustIDApplicationKey}
-            >
-              {copy.deleteAcoustIDKey}
-            </AppButton>
-          )}
-        </div>
-      </section>
+      <div className={styles.group}>
+        <AcoustIDKeys
+          locale={locale}
+          model={acoustID}
+          disabled={snapshot.busy}
+        />
+      </div>
 
       <section
         aria-labelledby="settings-musicbrainz-title"

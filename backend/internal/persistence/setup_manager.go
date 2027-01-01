@@ -262,15 +262,18 @@ func (repository *SetupManagerRepository) createOperationAndEnqueueTx(ctx contex
 			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
 				return fmt.Errorf("enqueue AcoustID operation: lock configuration: %w", err)
 			}
-			var currentRevision string
-			if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='internal_acoustid_config_identity'`).Scan(ctx, &currentRevision); err != nil {
+			if operation.ProviderSourceID == nil || operation.ProviderCacheKey == nil {
+				return fmt.Errorf("enqueue AcoustID operation: missing source or cache key")
+			}
+			currentRevision, err := acoustIDDeliveryRevision(ctx, tx, *operation.ProviderSourceID, *operation.ProviderCacheKey, operation.ProviderExplicitRefresh)
+			if err != nil {
 				return fmt.Errorf("enqueue AcoustID operation: read credential revision: %w", err)
 			}
 			if operation.ProviderConfigurationIdentity == nil || currentRevision != *operation.ProviderConfigurationIdentity {
 				return fmt.Errorf("enqueue AcoustID operation: credential configuration changed")
 			}
 			var sourceIdentity string
-			if operation.ProviderSourceID == nil || tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, *operation.ProviderSourceID).Scan(ctx, &sourceIdentity) != nil || sourceIdentity != acoustIDSourceIdentity {
+			if tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, *operation.ProviderSourceID).Scan(ctx, &sourceIdentity) != nil || sourceIdentity != acoustIDSourceIdentity {
 				return fmt.Errorf("enqueue AcoustID operation: source configuration changed")
 			}
 		} else {
@@ -1770,6 +1773,13 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		if locked.State != "failed" {
 			return fmt.Errorf("only failed operations can be retried")
 		}
+		if retryCacheKey != "" {
+			revision, err := acoustIDDeliveryRevision(ctx, tx, *locked.ProviderSourceID, retryCacheKey, locked.ProviderExplicitRefresh)
+			if err != nil {
+				return fmt.Errorf("retry AcoustID: %w", err)
+			}
+			locked.ProviderConfigurationIdentity = &revision
+		}
 		if independentReleaseAcquisition(captured) && (!independentReleaseAcquisition(locked) ||
 			*locked.ProviderSourceID != *captured.ProviderSourceID || *locked.ProviderCacheKey != *captured.ProviderCacheKey ||
 			*locked.ProviderConfigurationIdentity != *captured.ProviderConfigurationIdentity) {
@@ -1968,7 +1978,7 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		update := tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "provider_delivery_claimed_at")
 		if retryCacheKey != "" {
 			locked.ProviderCacheKey = &retryCacheKey
-			update = update.Column("provider_cache_key")
+			update = update.Column("provider_cache_key", "provider_configuration_identity")
 		}
 		if _, err := execOperationUpdate(ctx, tx, update.WherePK()); err != nil {
 			return fmt.Errorf("retry operation: %w", err)

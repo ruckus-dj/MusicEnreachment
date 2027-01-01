@@ -42,8 +42,6 @@ const english = {
   outputDirectoryAcceptedRefreshFailed:
     "The publication directory was accepted by the server, but could not be confirmed by reading it: {detail}",
   outputDirectoryChanged: "Publication directory changed.",
-  acoustIdSaved: "AcoustID application key saved.",
-  acoustIdDeleted: "AcoustID application key deleted.",
   musicBrainzSaved: "MusicBrainz mode saved.",
   musicBrainzThrottleSaved: "MusicBrainz request throttling saved.",
   invalidMusicBrainzUrl: "Enter a valid MusicBrainz base URL first.",
@@ -77,9 +75,6 @@ const english = {
     "Off by default. When enabled, future removal is permitted only after publication is verified successfully. Changing this setting does not delete existing files or start processing.",
   sourceWorkDirectoryHelp:
     "This setting is not required for setup or source-root registration, but is required for staged-source processing. It cannot be changed while operations or retained copies exist.",
-  acoustIdKeySavedHelp:
-    "The key is saved. Its value cannot be read from settings.",
-  acoustIdKeyMissingHelp: "No key is set; AcoustID lookup is unavailable.",
   activeNoOperation:
     "An active version or one used by an operation cannot be removed.",
   lastVerifiedCatalog: "Last successful catalog check:",
@@ -192,8 +187,6 @@ const russian: Record<SettingsMessageKey, string> = {
   outputDirectoryAcceptedRefreshFailed:
     "Каталог публикации принят сервером, но не удалось подтвердить его чтением: {detail}",
   outputDirectoryChanged: "Каталог публикации изменён.",
-  acoustIdSaved: "Ключ приложения AcoustID сохранён.",
-  acoustIdDeleted: "Ключ приложения AcoustID удалён.",
   musicBrainzSaved: "Режим MusicBrainz сохранён.",
   musicBrainzThrottleSaved: "Ограничение частоты MusicBrainz сохранено.",
   invalidMusicBrainzUrl: "Сначала задайте корректный базовый URL MusicBrainz.",
@@ -227,9 +220,6 @@ const russian: Record<SettingsMessageKey, string> = {
     "Выключено по умолчанию. При включении удаление в будущем может применяться только после успешной проверки публикации; изменение настройки не удаляет существующие файлы и не запускает обработку.",
   sourceWorkDirectoryHelp:
     "Настройка не требуется для Setup или регистрации source root, но обязательна для обработки staged-источников. Каталог нельзя изменить, пока существуют операции или сохранённые копии.",
-  acoustIdKeySavedHelp:
-    "Ключ сохранён. Его значение нельзя прочитать из настроек.",
-  acoustIdKeyMissingHelp: "Ключ не задан; поиск AcoustID недоступен.",
   activeNoOperation: "Активную или занятую операцией версию удалить нельзя.",
   lastVerifiedCatalog: "Последняя успешная проверка каталога:",
   operationError: "Ошибка операции:",

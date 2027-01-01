@@ -29,7 +29,7 @@ interface SetupSummaryToolsValues {
 interface SetupSummaryMetadataValues {
   musicbrainz: { verified: boolean; endpoint?: string };
   lrclibEnabled?: boolean;
-  hasAcoustIdKey?: boolean;
+  acoustID?: "verified" | "unverified" | "incomplete" | "missing";
   genreCatalogReady?: boolean;
 }
 
@@ -87,8 +87,10 @@ const copyByLocale = {
     acoustid: "AcoustID",
     lyricsEnabled: "Enabled — available for search",
     lyricsDisabled: "Disabled",
-    keySet: "Key is set",
-    keyNotSet: "Key is not set (optional)",
+    verified: "Both keys verified",
+    unverified: "Both keys saved, unverified",
+    incomplete: "One key missing",
+    missing: "Keys not set (optional)",
     genres: "Genre catalog",
     technicalDetails: "Technical details",
     platform: "Platform",
@@ -130,8 +132,10 @@ const copyByLocale = {
     acoustid: "AcoustID",
     lyricsEnabled: "Включены — доступны для поиска",
     lyricsDisabled: "Выключены",
-    keySet: "Ключ задан",
-    keyNotSet: "Ключ не задан (необязательно)",
+    verified: "Оба ключа проверены",
+    unverified: "Оба ключа сохранены без проверки",
+    incomplete: "Не хватает одного ключа",
+    missing: "Ключи не заданы (необязательно)",
     genres: "Каталог жанров",
     technicalDetails: "Технические сведения",
     platform: "Платформа",
@@ -308,10 +312,10 @@ export function SetupSummaryView({
                 }
               />
             )}
-            {metadata.hasAcoustIdKey !== undefined && (
+            {metadata.acoustID !== undefined && (
               <SummaryRow
                 label={copy.acoustid}
-                value={metadata.hasAcoustIdKey ? copy.keySet : copy.keyNotSet}
+                value={copy[metadata.acoustID]}
               />
             )}
             {metadata.genreCatalogReady !== undefined && (

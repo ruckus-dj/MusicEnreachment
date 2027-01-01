@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   activateToolInstallation,
   checkSettingsMusicbrainz,
-  deleteAcoustidApplicationKey,
   deleteToolInstallation,
   getBackgroundLoadSettings,
   getCatalogSearchIntervals,
@@ -10,7 +9,6 @@ import {
   listInstallations,
   listOperations,
   preflightToolsRootMove,
-  setAcoustidApplicationKey,
   startToolsRootMove,
   updateBackgroundLoadSettings,
   updateCatalogSearchInterval,
@@ -78,6 +76,7 @@ import {
   settingsHttpError,
   settingsMessage,
 } from "../../ui/features/settings/settingsMessages";
+import { acoustIDModel } from "../acoustID";
 import { browseServerDirectory } from "../components/DirectoryPicker";
 import { normalizeMusicBrainzBaseURL } from "../musicBrainzWebsite";
 import { useGitHubTokenFormModel } from "../tools/GitHubTokenForm";
@@ -2436,43 +2435,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     }
   }
 
-  async function writeAcoustIDApplicationKey(
-    write: () => Promise<void>,
-    success: "acoustIdSaved" | "acoustIdDeleted",
-  ) {
-    if (isEffectivelyBusy()) return false;
-    setBusy(true);
-    setError("");
-    setNotice(null);
-    try {
-      await write();
-    } catch (reason) {
-      setError(message(reason));
-      setBusy(false);
-      return false;
-    }
-    // The key has been accepted even if refreshing the saved status fails.
-    // Keep controls busy through that refresh, but let the UI clear the draft.
-    void refreshState()
-      .then(() => setNotice(settingsNotice(success)))
-      .catch((reason) => setError(message(reason)))
-      .finally(() => setBusy(false));
-    return true;
-  }
-
-  function saveAcoustIDApplicationKey(key: string) {
-    if (key.length === 0) return false;
-    return writeAcoustIDApplicationKey(async () => {
-      settingsSuccessful(await setAcoustidApplicationKey({ key }), 204);
-    }, "acoustIdSaved");
-  }
-
-  function deleteAcoustIDApplicationKey() {
-    return writeAcoustIDApplicationKey(async () => {
-      settingsSuccessful(await deleteAcoustidApplicationKey(), 204);
-    }, "acoustIdDeleted");
-  }
-
   function validConcurrency(value: string) {
     const trimmed = value.trim();
     return (
@@ -4089,9 +4051,17 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                       },
                     ],
                   },
-                  acoustID: {
-                    hasKey: state.settings.has_acoustid_application_key,
-                  },
+                  acoustID: acoustIDModel(
+                    state.settings,
+                    (busy) => {
+                      if (busy) {
+                        setError("");
+                        setNotice(null);
+                      }
+                      setBusy(busy);
+                    },
+                    refreshState,
+                  ),
                   musicBrainz: {
                     mode: musicBrainz.value?.mode ?? "public",
                     baseURL: musicBrainz.value?.baseURL ?? "",
@@ -4145,8 +4115,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                   },
                 },
                 actions: {
-                  onSaveAcoustIDApplicationKey: saveAcoustIDApplicationKey,
-                  onDeleteAcoustIDApplicationKey: deleteAcoustIDApplicationKey,
                   onMusicBrainzModeChange: saveMusicBrainzMode,
                   onMusicBrainzBaseURLChange: (baseURL) => {
                     setAuthEnabledDraft(undefined);

@@ -656,9 +656,17 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	defer cancel()
 	inventory := persistence.NewSourceInventoryRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-key"); err != nil {
-		t.Fatal(err)
+	savePair := func(client, user string) {
+		t.Helper()
+		current, err := registry.ReadAcoustIDCredentials(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.SaveAcoustIDCredentials(ctx, current.Revision, client, user); err != nil {
+			t.Fatal(err)
+		}
 	}
+	savePair("queue-test-key", "queue-test-user")
 	dir := t.TempDir()
 	root, err := service.NewSourceRoots(inventory, registry).Create(ctx, "Source", dir, service.SourceProcessingModeInPlace)
 	if err != nil {
@@ -704,9 +712,20 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		case durations <- r.FormValue("duration"):
 		default:
 		}
-		if requests.Add(1) == 1 || r.FormValue("duration") == "183" {
+		n := requests.Add(1)
+		client, user := "queue-test-new-key", "queue-test-new-user"
+		if n == 1 {
+			client = "queue-test-key"
+		}
+		if n <= 2 {
+			user = "queue-test-user"
+		}
+		if r.PostFormValue("client") != client || r.PostFormValue("user") != user {
+			t.Error("AcoustID delivery did not use the current credential pair")
+		}
+		if n == 1 || r.FormValue("duration") == "183" {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("provider-private-body queue-test-key"))
+			_, _ = w.Write([]byte("provider-private-body " + client + " " + user))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -745,6 +764,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	}
 	if failed.SafeError == nil || !strings.Contains(*failed.SafeError, "HTTP 503") ||
 		strings.Contains(*failed.SafeError, "queue-test-key") ||
+		strings.Contains(*failed.SafeError, "queue-test-user") ||
 		strings.Contains(*failed.SafeError, "provider-private-body") ||
 		strings.Contains(*failed.SafeError, server.URL) {
 		t.Fatalf("unsafe or imprecise AcoustID error: %v", failed.SafeError)
@@ -756,6 +776,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	diagnostic, recorded := readDeliveryDiagnostic(failedDelivery, failedDelivery.Attempt)
 	if !recorded || !diagnostic.Failed || diagnostic.Reason != "http_status" || diagnostic.HTTPStatus != http.StatusServiceUnavailable ||
 		strings.Contains(string(failedDelivery.Metadata), "queue-test-key") ||
+		strings.Contains(string(failedDelivery.Metadata), "queue-test-user") ||
 		strings.Contains(string(failedDelivery.Metadata), "provider-private-body") ||
 		strings.Contains(string(failedDelivery.Metadata), server.URL) {
 		t.Fatalf("AcoustID settlement lost or leaked its diagnostic: %+v", diagnostic)
@@ -765,12 +786,13 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		WHERE work_id=? AND step='fingerprint'`, newFingerprintID, workID); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-new-key"); err != nil {
-		t.Fatal(err)
-	}
+	savePair("queue-test-new-key", "queue-test-user")
 	retry, err := service.NewOperationsWithRiver(session.repo, session.client).Retry(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if failed.ProviderConfigurationIdentity == nil || retry.ProviderConfigurationIdentity == nil || *retry.ProviderConfigurationIdentity == *failed.ProviderConfigurationIdentity {
+		t.Fatal("AcoustID retry retained the previous credential revision")
 	}
 	assertAcoustIDDelivery(t, retry, "succeeded")
 	if requests.Load() != 2 {
@@ -825,11 +847,24 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	if err := cache.ApplyAcoustIDResponse(ctx, ticket, revision, time.Now(), []byte(`{"available":false}`), fence); err == nil || !strings.Contains(err.Error(), "operation delivery is stale") {
 		t.Fatalf("stale response write: %v", err)
 	}
+	// A current delivery epoch cannot publish across a credential change.
+	// Recovery and subsequent ordinary lookups can still reuse the accepted answer.
+	registry = settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.DeleteAcoustIDUserKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fence.ExecutionEpoch = next
+	if err := cache.ApplyAcoustIDResponse(ctx, ticket, revision, time.Now(), []byte(`{"available":false}`), fence); err == nil || !strings.Contains(err.Error(), "credential configuration changed") {
+		t.Fatalf("response after user deletion: %v", err)
+	}
 	if _, err := db.ExecContext(ctx, expireClaim, active.ID); err != nil {
 		t.Fatal(err)
 	}
 	session = startLookupSession(t, ctx, db, server)
 	assertAcoustIDDelivery(t, active, "succeeded")
+	if op, err := session.fetch.StartAcoustIDLookup(ctx, workID, true); err == nil || op != nil {
+		t.Fatal("explicit refresh admitted without a user key")
+	}
 
 	// Recompute the same fingerprint under unrelated work and result IDs.
 	otherWorkID := seedWork(t, "other.flac", 181, "audio bytes")
@@ -856,6 +891,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 
 	// Hold River deliveries until all competing admissions have returned.
 	session.stop()
+	savePair("queue-test-new-key", "queue-test-new-user")
 	type observations struct {
 		variant domain.MediaVariantID
 		probe   uuid.UUID
@@ -1180,10 +1216,34 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	})
 
 	beforeSkip := requests.Load()
-	if err := settings.New(persistence.NewSettingsRepository(db), nil).DeleteAcoustIDApplicationKey(ctx); err != nil {
+	// Simulate a legacy verification proof with the same revision and both keys.
+	current, err := registry.ReadAcoustIDCredentials(ctx)
+	if err != nil || !current.Ready() {
+		t.Fatal("expected a verified pair before removing its proof")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM app_setting WHERE setting_name='acoustid_keys_verified'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES('acoustid_application_key_verified','true')
+		ON CONFLICT(setting_name) DO UPDATE SET setting_value='true'`); err != nil {
 		t.Fatal(err)
 	}
 	disabled := file(t, "disabled.flac", "disabled", 185)
+	if _, err := cache.BeginAcoustIDRefresh(ctx, *reused.ProviderSourceID, *reused.ProviderCacheKey, current.Revision); err == nil {
+		t.Fatal("refresh reserved with legacy verification")
+	}
+	identify(t, disabled, nil, domain.IdentificationSkipped)
+	identify(t, copies[0], nil, domain.IdentificationReady)
+	if op, err := session.fetch.StartAcoustIDLookup(ctx, disabled.WorkID, false); err == nil || op != nil {
+		t.Fatal("uncached lookup admitted with legacy verification")
+	}
+	if op, err := service.NewOperationsWithRiver(session.repo, session.client).Retry(ctx, failedLookup); err == nil || op != nil {
+		t.Fatal("uncached retry admitted with legacy verification")
+	}
+	assertOperationState(t, ctx, session.repo, failedLookup, "failed")
+	if err := registry.DeleteAcoustIDApplicationKey(ctx); err != nil {
+		t.Fatal(err)
+	}
 	skipped := identify(t, disabled, nil, domain.IdentificationSkipped)
 	if skipped[0].OperationID != uuid.Nil || requests.Load() != beforeSkip {
 		t.Fatalf("unexpected Identify delivery: %+v, requests=%d", skipped, requests.Load())

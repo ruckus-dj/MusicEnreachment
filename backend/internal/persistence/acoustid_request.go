@@ -90,6 +90,8 @@ func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context
 		if execution.CacheKey != admittedKey {
 			return ErrSourceAnalysisStale
 		}
+		// Recovery can reuse an accepted payload after key deletion. The
+		// revision alone never authorizes a refresh or a response write.
 		if err := tx.NewRaw(`SELECT config.setting_value FROM app_setting config
 			JOIN provider_source p ON p.id=? AND p.configuration_identity=?
 			WHERE config.setting_name='internal_acoustid_config_identity' AND config.setting_value <> ''`,
@@ -110,6 +112,28 @@ func (repository *ProviderCacheRepository) ReadCurrentAcoustIDLookup(ctx context
 		return err
 	})
 	return execution, err
+}
+
+// Admission and retry hold the configuration lock. An ordinary delivery can
+// still reuse an accepted answer after either credential has been removed.
+func acoustIDDeliveryRevision(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, key string, refresh bool) (string, error) {
+	configured, revision, err := readAcoustIDReadiness(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	if configured {
+		return revision, nil
+	}
+	if !refresh && revision != "" {
+		cached, err := hasAcoustIDResponse(ctx, tx, sourceID, key)
+		if err != nil {
+			return "", err
+		}
+		if cached {
+			return revision, nil
+		}
+	}
+	return "", errors.New("AcoustID delivery unavailable")
 }
 
 func hasAcoustIDResponse(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, key string) (bool, error) {

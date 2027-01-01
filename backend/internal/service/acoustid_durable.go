@@ -103,11 +103,11 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 	if input.Cached && !operation.ProviderExplicitRefresh {
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_reused")
 	}
-	_, present, currentRevision, err := service.registry.ReadAcoustIDCredential(ctx)
+	pair, err := service.registry.ReadAcoustIDCredentials(ctx)
 	if err != nil {
 		return readFailure(err, "The AcoustID configuration could not be read.")
 	}
-	if !present || currentRevision != input.Revision {
+	if !pair.Ready() || pair.Revision != input.Revision {
 		return fail("configuration_changed", "The AcoustID configuration changed before the request.", 0, nil)
 	}
 	duration, validDuration := acoustid.LookupDuration(input.ReportedDuration)
@@ -123,7 +123,11 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 	result, err := service.factory.LookupAcoustIDUnderRevision(lookupCtx, input.Revision, input.Fingerprint, duration)
 	if err != nil {
 		code, status, safe := acoustid.FailureDiagnostic(err)
-		return fail(code, safe, status, err, failureAttrs()...)
+		attrs := failureAttrs()
+		if responseCode := acoustid.ResponseCode(err); responseCode != 0 {
+			attrs = append(attrs, "acoustid_error_code", responseCode)
+		}
+		return fail(code, safe, status, err, attrs...)
 	}
 	if !result.Available {
 		return fail("configuration_unavailable", "The current AcoustID configuration is unavailable.", 0, nil)

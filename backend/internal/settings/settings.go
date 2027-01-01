@@ -53,7 +53,9 @@ const (
 	SetupCompletedAtKey                 = "setup_completed_at"
 	SourceFileConcurrencyKey            = "source_file_concurrency"
 	AcoustIDApplicationKey              = "acoustid_application_key"
-	AcoustIDApplicationKeyVerifiedKey   = "acoustid_application_key_verified"
+	AcoustIDUserKey                     = "acoustid_user_key"
+	AcoustIDKeysVerifiedKey             = "acoustid_keys_verified"
+	AcoustIDConfigIdentityKey           = "internal_acoustid_config_identity"
 	GitHubTokenKey                      = "github_token"
 	MusicBrainzSelfHostedThrottleKey    = "musicbrainz_self_hosted_throttle"
 	MusicBrainzSelfHostedDelayKey       = "musicbrainz_self_hosted_delay_seconds"
@@ -125,9 +127,29 @@ type conditionalRuntimeUpdateStore interface {
 	UpdateRuntimeIfCurrent(context.Context, string, string, RuntimeSettingsExpected, map[string]string) error
 }
 
+var ErrAcoustIDConfigurationChanged = errors.New("AcoustID configuration changed during verification")
+
+type AcoustIDCredentials struct {
+	ApplicationKey string `json:"-"`
+	UserKey        string `json:"-"`
+	Revision       string
+	Verified       bool
+}
+
+func (c AcoustIDCredentials) Ready() bool {
+	return c.Verified && strings.TrimSpace(c.Revision) != "" && c.ValidKeys()
+}
+
+func (c AcoustIDCredentials) ValidKeys() bool {
+	return strings.TrimSpace(c.ApplicationKey) != "" && len(c.ApplicationKey) <= 4096 &&
+		strings.TrimSpace(c.UserKey) != "" && len(c.UserKey) <= 4096
+}
+
 type acoustIDCredentialStore interface {
-	SetOrDeleteAcoustIDCredential(context.Context, *string, bool) error
-	ReadAcoustIDCredential(context.Context) (string, bool, string, error)
+	ReadAcoustIDCredentials(context.Context) (AcoustIDCredentials, error)
+	SaveAcoustIDCredentials(context.Context, string, string, string) error
+	DeleteAcoustIDApplicationKey(context.Context) error
+	DeleteAcoustIDUserKey(context.Context) error
 }
 
 type Platform struct{ GOOS, GOARCH string }
@@ -223,7 +245,8 @@ type RuntimeSettings struct {
 	OutputCaseSensitive               *bool
 	OutputUnicodeNormalization        string
 	HasAcoustIDApplicationKey         bool
-	AcoustIDApplicationKeyVerified    bool
+	HasAcoustIDUserKey                bool
+	AcoustIDKeysVerified              bool
 	HasGitHubToken                    bool
 	MusicBrainzSelfHostedThrottle     bool
 	MusicBrainzSelfHostedDelaySeconds float64
@@ -235,7 +258,8 @@ type RuntimeSettings struct {
 type RuntimeSettingsValues struct {
 	Values                         map[string]string
 	HasAcoustIDApplicationKey      bool
-	AcoustIDApplicationKeyVerified bool
+	HasAcoustIDUserKey             bool
+	AcoustIDKeysVerified           bool
 	HasGitHubToken                 bool
 	MusicBrainzBasicAuthConfigured bool
 }
@@ -365,37 +389,48 @@ func (r *Registry) SetLogLevel(ctx context.Context, value string) error {
 	return nil
 }
 
-// SetAcoustIDApplicationKey saves the exact supplied application key with its
-// successful upstream verification proof.
-func (r *Registry) SetAcoustIDApplicationKey(ctx context.Context, value string) error {
-	if value == "" || len(value) > 4096 {
-		return fmt.Errorf("AcoustID application key is invalid")
-	}
+func (r *Registry) acoustIDStore() (acoustIDCredentialStore, error) {
 	store, ok := r.store.(acoustIDCredentialStore)
 	if !ok {
-		return fmt.Errorf("atomic AcoustID credential storage is unavailable")
+		return nil, fmt.Errorf("atomic AcoustID credential storage is unavailable")
 	}
-	return store.SetOrDeleteAcoustIDCredential(ctx, &value, true)
+	return store, nil
 }
 
-// DeleteAcoustIDApplicationKey removes the application key entirely. Its
-// absence is the sole signal that AcoustID lookup is unavailable.
+func (r *Registry) ReadAcoustIDCredentials(ctx context.Context) (AcoustIDCredentials, error) {
+	store, err := r.acoustIDStore()
+	if err != nil {
+		return AcoustIDCredentials{}, err
+	}
+	return store.ReadAcoustIDCredentials(ctx)
+}
+
+// SaveAcoustIDCredentials commits the exact pair probed against expectedRevision.
+func (r *Registry) SaveAcoustIDCredentials(ctx context.Context, expectedRevision, applicationKey, userKey string) error {
+	if !(AcoustIDCredentials{ApplicationKey: applicationKey, UserKey: userKey}).ValidKeys() {
+		return fmt.Errorf("invalid AcoustID credentials")
+	}
+	store, err := r.acoustIDStore()
+	if err != nil {
+		return err
+	}
+	return store.SaveAcoustIDCredentials(ctx, expectedRevision, applicationKey, userKey)
+}
+
 func (r *Registry) DeleteAcoustIDApplicationKey(ctx context.Context) error {
-	store, ok := r.store.(acoustIDCredentialStore)
-	if !ok {
-		return fmt.Errorf("atomic AcoustID credential storage is unavailable")
+	store, err := r.acoustIDStore()
+	if err != nil {
+		return err
 	}
-	return store.SetOrDeleteAcoustIDCredential(ctx, nil, false)
+	return store.DeleteAcoustIDApplicationKey(ctx)
 }
 
-// ReadAcoustIDCredential returns the secret together with its coherently read
-// opaque configuration revision for internal provider execution only.
-func (r *Registry) ReadAcoustIDCredential(ctx context.Context) (key string, present bool, revision string, err error) {
-	store, ok := r.store.(acoustIDCredentialStore)
-	if !ok {
-		return "", false, "", fmt.Errorf("atomic AcoustID credential storage is unavailable")
+func (r *Registry) DeleteAcoustIDUserKey(ctx context.Context) error {
+	store, err := r.acoustIDStore()
+	if err != nil {
+		return err
 	}
-	return store.ReadAcoustIDCredential(ctx)
+	return store.DeleteAcoustIDUserKey(ctx)
 }
 
 func (r *Registry) LoadLogLevel(ctx context.Context) error {
@@ -1337,7 +1372,6 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
-	acoustIDVerified := snapshot.AcoustIDApplicationKeyVerified
 	fileConcurrency, err := parseSnapshotSetting(values, sourceFileConcurrencySetting)
 	if err != nil {
 		return RuntimeSettings{}, err
@@ -1382,7 +1416,8 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 		OutputCaseSensitive:               caseSensitive,
 		OutputUnicodeNormalization:        unicodeNormalization,
 		HasAcoustIDApplicationKey:         snapshot.HasAcoustIDApplicationKey,
-		AcoustIDApplicationKeyVerified:    snapshot.HasAcoustIDApplicationKey && acoustIDVerified,
+		HasAcoustIDUserKey:                snapshot.HasAcoustIDUserKey,
+		AcoustIDKeysVerified:              snapshot.HasAcoustIDApplicationKey && snapshot.HasAcoustIDUserKey && snapshot.AcoustIDKeysVerified,
 		HasGitHubToken:                    snapshot.HasGitHubToken,
 		MusicBrainzSelfHostedThrottle:     selfHostedThrottle,
 		MusicBrainzSelfHostedDelaySeconds: selfHostedDelay,

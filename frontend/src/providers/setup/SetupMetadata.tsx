@@ -23,7 +23,7 @@ import {
   setupHttpError,
   setupMessage,
 } from "../../ui/features/setup/setupMessages";
-import { useSetupAcoustIDModel } from "./AcoustIDKeyForm";
+import { acoustIDModel } from "../acoustID";
 
 export interface SetupMetadataAction {
   continue: () => Promise<boolean>;
@@ -343,17 +343,7 @@ export function useSetupMetadataModel({
     },
     acoustID:
       state.platform.supported && !state.platform.diagnostic
-        ? {
-            useModel() {
-              return useSetupAcoustIDModel({
-                hasKey: state.settings.has_acoustid_application_key,
-                verified: state.settings.acoustid_application_key_verified,
-                onChanged: refresh,
-                onBusyChange: setKeyPending,
-                disabled: disabled || pending,
-              });
-            },
-          }
+        ? acoustIDModel(state.settings, setKeyPending, refresh)
         : undefined,
     error: error
       ? { text: setupFeedbackText(error, locale), focusKey: error }

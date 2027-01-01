@@ -18,7 +18,8 @@ it("persists AcoustID verification separately from the write-only key", () => {
   const settings = {
     ...initialDemoSettings,
     hasAcoustIDApplicationKey: true,
-    acoustIDVerified: true,
+    hasAcoustIDUserKey: true,
+    acoustIDKeysVerified: true,
   };
   writeSetupDraft(
     storage,
@@ -29,7 +30,8 @@ it("persists AcoustID verification separately from the write-only key", () => {
   expect(JSON.parse(stored).settings).toEqual(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
-      acoustIDVerified: true,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: true,
     }),
   );
 
@@ -37,18 +39,19 @@ it("persists AcoustID verification separately from the write-only key", () => {
   expect(restoreSetupSettings(initialDemoSettings, restored)).toEqual(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
-      acoustIDVerified: true,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: true,
     }),
   );
 });
 
-it("does not promote a legacy saved key without recorded verification", () => {
+it("ignores legacy verification for the application key alone", () => {
   const storage = getSetupDraftStorage();
   storage?.setItem(
     setupDraftStorageKey,
     JSON.stringify({
       version: 1,
-      settings: { hasAcoustIDApplicationKey: true },
+      settings: { hasAcoustIDApplicationKey: true, acoustIDVerified: true },
     }),
   );
 
@@ -57,7 +60,7 @@ it("does not promote a legacy saved key without recorded verification", () => {
     readSetupDraft(storage),
   );
   expect(restored.hasAcoustIDApplicationKey).toBe(true);
-  expect(restored.acoustIDVerified).not.toBe(true);
+  expect(restored.acoustIDKeysVerified).not.toBe(true);
 });
 
 it("drops persisted verification when no saved key backs it", () => {
@@ -66,7 +69,7 @@ it("drops persisted verification when no saved key backs it", () => {
     setupDraftStorageKey,
     JSON.stringify({
       version: 1,
-      settings: { acoustIDVerified: true },
+      settings: { acoustIDKeysVerified: true },
     }),
   );
 
@@ -74,7 +77,7 @@ it("drops persisted verification when no saved key backs it", () => {
     initialDemoSettings,
     readSetupDraft(storage),
   );
-  expect(restored.acoustIDVerified).not.toBe(true);
+  expect(restored.acoustIDKeysVerified).not.toBe(true);
 });
 
 it("persists the committed auto-complete albums setting", () => {

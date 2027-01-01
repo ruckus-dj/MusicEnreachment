@@ -25,6 +25,7 @@ import type {
   SettingsReview,
   SettingsReviewEvent,
 } from "../../../ui/features/settings/settingsInteractions";
+import { acoustIDDemo } from "../acoustIDDemo";
 import { useI18n } from "../demoPreferences";
 import { genreCatalog } from "../genres/catalogue";
 import type {
@@ -121,8 +122,8 @@ export interface DemoSettings {
   musicBrainzVerified?: boolean;
   musicBrainzVerifiedFingerprint?: string;
   hasAcoustIDApplicationKey?: boolean;
-  /** Mocked successful API check for the saved AcoustID key. */
-  acoustIDVerified?: boolean;
+  hasAcoustIDUserKey?: boolean;
+  acoustIDKeysVerified?: boolean;
   hasGitHubToken?: boolean;
   lrclibEnabled?: boolean;
   concurrency?: string;
@@ -171,7 +172,8 @@ export const initialDemoSettings: DemoSettings = {
   musicBrainzMetadataInterval: "336",
   musicBrainzVerified: false,
   hasAcoustIDApplicationKey: false,
-  acoustIDVerified: false,
+  hasAcoustIDUserKey: false,
+  acoustIDKeysVerified: false,
   lrclibEnabled: true,
   concurrency: "4",
   backgroundLoad: initialDemoBackgroundLoad,
@@ -418,26 +420,6 @@ export function useDemoSettingsModel({
   toolMoves,
 }: SettingsScreenProps): SettingsScreenViewProps {
   const { locale } = useI18n();
-  /**
-   * Unrelated settings saves preserve AcoustID proof. Only a caller that
-   * records an AcoustID change may set the tick, and it survives only while a
-   * key is saved.
-   */
-  const commitSettings = (
-    next: DemoSettings,
-    acoustIDVerified?: boolean,
-  ): void => {
-    onSettings(
-      acoustIDVerified === undefined
-        ? next
-        : {
-            ...next,
-            acoustIDVerified:
-              acoustIDVerified === true &&
-              next.hasAcoustIDApplicationKey === true,
-          },
-    );
-  };
   const toolCatalog = useToolCatalogDemoProvider();
   const publishReview = useRef<((event: SettingsReviewEvent) => void) | null>(
     null,
@@ -505,7 +487,7 @@ export function useDemoSettingsModel({
         setProviderCheckFailed(true);
         return;
       }
-      commitSettings({
+      onSettings({
         ...settings,
         musicBrainzVerified: true,
         musicBrainzVerifiedFingerprint: attempt.fingerprint,
@@ -802,7 +784,7 @@ export function useDemoSettingsModel({
       publicationTemplate,
       workDirectory,
     };
-    commitSettings({
+    onSettings({
       ...settings,
       backgroundLoad: backgroundNumbers,
       searchIntervals: {
@@ -872,7 +854,7 @@ export function useDemoSettingsModel({
     const concurrency = merged.concurrency;
     const conflict = confirmValueConflict("concurrency", approval);
     if (conflict) return conflict;
-    commitSettings({ ...settings, concurrency, runtimeSaved: true });
+    onSettings({ ...settings, concurrency, runtimeSaved: true });
     setDraftState((current) => ({
       baseline: { ...current.baseline, concurrency },
       value: { ...current.value, concurrency },
@@ -911,7 +893,7 @@ export function useDemoSettingsModel({
     const conflict = confirmValueConflict("backgroundLoad", approval);
     if (conflict) return conflict;
     const patch = backgroundLoadDraftPatch(backgroundLoadValues(numbers));
-    commitSettings({
+    onSettings({
       ...settings,
       backgroundLoad: numbers,
       runtimeSaved: true,
@@ -944,7 +926,7 @@ export function useDemoSettingsModel({
     const matchingPairThreshold = merged.matchingPairThreshold;
     const conflict = confirmValueConflict("matchingThreshold", approval);
     if (conflict) return conflict;
-    commitSettings({
+    onSettings({
       ...settings,
       matchingPairThreshold,
       runtimeSaved: true,
@@ -997,7 +979,7 @@ export function useDemoSettingsModel({
     if (validateTemplate(publicationTemplate)) return;
     const conflict = confirmFolderConflict("publicationTemplate", approval);
     if (conflict) return conflict;
-    commitSettings({ ...settings, publicationTemplate });
+    onSettings({ ...settings, publicationTemplate });
     setDraftState((current) => ({
       baseline: { ...current.baseline, publicationTemplate },
       value: { ...current.value, publicationTemplate },
@@ -1034,7 +1016,7 @@ export function useDemoSettingsModel({
     if (validateWorkDirectory(workDirectory)) return;
     const conflict = confirmFolderConflict("workDirectory", approval);
     if (conflict) return conflict;
-    commitSettings({ ...settings, workDirectory });
+    onSettings({ ...settings, workDirectory });
     setDraftState((current) => ({
       baseline: { ...current.baseline, workDirectory },
       value: { ...current.value, workDirectory },
@@ -1081,7 +1063,7 @@ export function useDemoSettingsModel({
       }),
     };
     setProviderCheckFailed(false);
-    commitSettings({
+    onSettings({
       ...settings,
       musicBrainzMode,
       musicBrainzURL: savedMusicBrainzURL,
@@ -1218,7 +1200,7 @@ export function useDemoSettingsModel({
       !providerGroupConflicts
     ) {
       if (musicBrainzMode !== (settings.musicBrainzMode ?? "")) {
-        commitSettings({
+        onSettings({
           ...settings,
           musicBrainzMode,
           musicBrainzVerified: true,
@@ -1234,14 +1216,8 @@ export function useDemoSettingsModel({
     }
     updateDraft({ musicBrainzMode });
   };
-  const update = (values: Partial<DemoSettings>) => {
-    if (values.hasAcoustIDApplicationKey === undefined) {
-      commitSettings({ ...settings, ...values });
-      return;
-    }
-    // The ordinary update path does not run the mocked AcoustID check.
-    commitSettings({ ...settings, ...values }, false);
-  };
+  const update = (values: Partial<DemoSettings>) =>
+    onSettings({ ...settings, ...values });
   const currentOutput = settings.currentOutput ?? "/srv/music";
   const platformMismatch = settings.platformMismatch ?? false;
   const installations = settings.installations ?? initialDemoInstallations;
@@ -1354,17 +1330,6 @@ export function useDemoSettingsModel({
       },
     };
   });
-  const saveAcoustIDApplicationKey = (key: string) => {
-    if (!key) return false;
-    // The prototype has no network: saving the write-only draft stands in for
-    // a successful AcoustID API check.
-    commitSettings({ ...settings, hasAcoustIDApplicationKey: true }, true);
-    return true;
-  };
-  const deleteAcoustIDApplicationKey = () => {
-    commitSettings({ ...settings, hasAcoustIDApplicationKey: false }, false);
-    return true;
-  };
   const discardDraft = () => {
     setDraftStorageWarning(
       !writeSettingsDraft(getSettingsDraftStorage(), null),
@@ -1738,9 +1703,7 @@ export function useDemoSettingsModel({
       locale,
       snapshot: {
         busy: pendingMusicBrainzCheck?.saving ?? false,
-        acoustID: {
-          hasKey: settings.hasAcoustIDApplicationKey ?? false,
-        },
+        acoustID: acoustIDDemo(settings, onSettings),
         musicBrainz: {
           mode: draftState.value.musicBrainzMode,
           baseURL: draftState.value.musicBrainzURL,
@@ -1805,8 +1768,6 @@ export function useDemoSettingsModel({
         },
       },
       actions: {
-        onSaveAcoustIDApplicationKey: saveAcoustIDApplicationKey,
-        onDeleteAcoustIDApplicationKey: deleteAcoustIDApplicationKey,
         onMusicBrainzModeChange: (mode) => {
           setAuthConfigured(false);
           setAuthEnabled(false);

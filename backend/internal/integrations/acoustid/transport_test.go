@@ -155,11 +155,11 @@ func TestPublicLookupWaitsThroughCooldownBeforeStartingItsTimeout(t *testing.T) 
 				io.NopCloser(strings.NewReader(`{"status":"ok","results":[]}`))), nil
 		})
 		client := newPublicLookupClient("https://acoustid.test/lookup", newPublicTransport(base, newPublicGate(providerthrottle.Options{})))
-		if _, err := client.Lookup(t.Context(), "key", "AQAA", 180); err == nil {
-			t.Fatal("expected rate limit error")
+		if err := client.VerifyKeys(t.Context(), applicationKey, userKey); ResponseCode(err) != 14 || calls != 1 {
+			t.Fatalf("probe error = %v, calls = %d", err, calls)
 		}
 		start := time.Now()
-		result, err := client.Lookup(t.Context(), "key", "AQAA", 180)
+		result, err := client.Lookup(t.Context(), applicationKey, userKey, fingerprint, 180)
 		if err != nil || !result.Available || time.Since(start) != 15*time.Second || calls != 2 {
 			t.Fatalf("later lookup = %+v, %v; elapsed=%s, network calls=%d", result, err, time.Since(start), calls)
 		}

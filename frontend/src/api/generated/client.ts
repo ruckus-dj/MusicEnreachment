@@ -199,6 +199,7 @@ import type {
   StartInstallBody,
   StartMoveBody,
   UpdateAcoustIDApplicationKeyBody,
+  UpdateAcoustIDKeysBody,
   UpdateLRCLIBBody,
   UpdateLogLevelBody,
   UpdateMusicBrainzBody,
@@ -16462,6 +16463,11 @@ export type setAcoustidApplicationKeyResponse204 = {
   status: 204
 }
 
+export type setAcoustidApplicationKeyResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
 export type setAcoustidApplicationKeyResponse422 = {
   data: ErrorModel
   status: 422
@@ -16485,7 +16491,7 @@ export type setAcoustidApplicationKeyResponse503 = {
 export type setAcoustidApplicationKeyResponseSuccess = (setAcoustidApplicationKeyResponse204) & {
   headers: Headers;
 };
-export type setAcoustidApplicationKeyResponseError = (setAcoustidApplicationKeyResponse422 | setAcoustidApplicationKeyResponse500 | setAcoustidApplicationKeyResponse502 | setAcoustidApplicationKeyResponse503) & {
+export type setAcoustidApplicationKeyResponseError = (setAcoustidApplicationKeyResponse409 | setAcoustidApplicationKeyResponse422 | setAcoustidApplicationKeyResponse500 | setAcoustidApplicationKeyResponse502 | setAcoustidApplicationKeyResponse503) & {
   headers: Headers;
 };
 
@@ -16500,7 +16506,7 @@ export const getSetAcoustidApplicationKeyUrl = () => {
 }
 
 /**
- * @summary Set the AcoustID application key
+ * @summary Replace the AcoustID application key using the saved user key
  */
 export const setAcoustidApplicationKey = async (updateAcoustIDApplicationKeyBody: NonReadonly<UpdateAcoustIDApplicationKeyBody>, options?: RequestInit): Promise<setAcoustidApplicationKeyResponse> => {
 
@@ -16573,7 +16579,7 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
     export type SetAcoustidApplicationKeyMutationVariables = {data: NonReadonly<UpdateAcoustIDApplicationKeyBody>}
 
     /**
- * @summary Set the AcoustID application key
+ * @summary Replace the AcoustID application key using the saved user key
  */
 export const useSetAcoustidApplicationKey = <TError = ErrorModel,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof setAcoustidApplicationKey>>, TError,SetAcoustidApplicationKeyMutationVariables, TContext>, fetch?: RequestInit}
@@ -16584,6 +16590,240 @@ export const useSetAcoustidApplicationKey = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getSetAcoustidApplicationKeyMutationOptions(options), queryClient);
+    }
+
+export type setAcoustidKeysResponse204 = {
+  data: void
+  status: 204
+}
+
+export type setAcoustidKeysResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type setAcoustidKeysResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type setAcoustidKeysResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type setAcoustidKeysResponse502 = {
+  data: ErrorModel
+  status: 502
+}
+
+export type setAcoustidKeysResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type setAcoustidKeysResponseSuccess = (setAcoustidKeysResponse204) & {
+  headers: Headers;
+};
+export type setAcoustidKeysResponseError = (setAcoustidKeysResponse409 | setAcoustidKeysResponse422 | setAcoustidKeysResponse500 | setAcoustidKeysResponse502 | setAcoustidKeysResponse503) & {
+  headers: Headers;
+};
+
+export type setAcoustidKeysResponse = (setAcoustidKeysResponseSuccess | setAcoustidKeysResponseError)
+
+export const getSetAcoustidKeysUrl = () => {
+
+
+
+
+  return `/api/settings/acoustid/keys`
+}
+
+/**
+ * @summary Verify and save AcoustID keys, retaining omitted values
+ */
+export const setAcoustidKeys = async (updateAcoustIDKeysBody: NonReadonly<UpdateAcoustIDKeysBody>, options?: RequestInit): Promise<setAcoustidKeysResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getSetAcoustidKeysUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(updateAcoustIDKeysBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: setAcoustidKeysResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as setAcoustidKeysResponse
+}
+
+
+
+
+
+export const getSetAcoustidKeysMutationKey = () => ['setAcoustidKeys'] as const;
+
+export const getSetAcoustidKeysMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof setAcoustidKeys>>, TError,SetAcoustidKeysMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof setAcoustidKeys>>, TError,SetAcoustidKeysMutationVariables, TContext> => {
+
+const mutationKey = getSetAcoustidKeysMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof setAcoustidKeys>>, SetAcoustidKeysMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  setAcoustidKeys(data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SetAcoustidKeysMutationResult = NonNullable<Awaited<ReturnType<typeof setAcoustidKeys>>>
+    export type SetAcoustidKeysMutationBody = NonReadonly<UpdateAcoustIDKeysBody>
+    export type SetAcoustidKeysMutationError = ErrorModel
+    export type SetAcoustidKeysMutationVariables = {data: NonReadonly<UpdateAcoustIDKeysBody>}
+
+    /**
+ * @summary Verify and save AcoustID keys, retaining omitted values
+ */
+export const useSetAcoustidKeys = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof setAcoustidKeys>>, TError,SetAcoustidKeysMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof setAcoustidKeys>>,
+        TError,
+        SetAcoustidKeysMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSetAcoustidKeysMutationOptions(options), queryClient);
+    }
+
+export type deleteAcoustidUserKeyResponse204 = {
+  data: void
+  status: 204
+}
+
+export type deleteAcoustidUserKeyResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 204>
+}
+
+export type deleteAcoustidUserKeyResponseSuccess = (deleteAcoustidUserKeyResponse204) & {
+  headers: Headers;
+};
+export type deleteAcoustidUserKeyResponseError = (deleteAcoustidUserKeyResponseDefault) & {
+  headers: Headers;
+};
+
+export type deleteAcoustidUserKeyResponse = (deleteAcoustidUserKeyResponseSuccess | deleteAcoustidUserKeyResponseError)
+
+export const getDeleteAcoustidUserKeyUrl = () => {
+
+
+
+
+  return `/api/settings/acoustid/user-key`
+}
+
+/**
+ * @summary Delete the AcoustID user key
+ */
+export const deleteAcoustidUserKey = async ( options?: RequestInit): Promise<deleteAcoustidUserKeyResponse> => {
+
+  const res = await fetch(getDeleteAcoustidUserKeyUrl(),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteAcoustidUserKeyResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as deleteAcoustidUserKeyResponse
+}
+
+
+
+
+
+export const getDeleteAcoustidUserKeyMutationKey = () => ['deleteAcoustidUserKey'] as const;
+
+export const getDeleteAcoustidUserKeyMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteAcoustidUserKey>>, TError,void, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteAcoustidUserKey>>, TError,void, TContext> => {
+
+const mutationKey = getDeleteAcoustidUserKeyMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteAcoustidUserKey>>, void> = () => {
+
+
+          return  deleteAcoustidUserKey(fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteAcoustidUserKeyMutationResult = NonNullable<Awaited<ReturnType<typeof deleteAcoustidUserKey>>>
+
+    export type DeleteAcoustidUserKeyMutationError = ErrorModel
+
+
+    /**
+ * @summary Delete the AcoustID user key
+ */
+export const useDeleteAcoustidUserKey = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteAcoustidUserKey>>, TError,void, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof deleteAcoustidUserKey>>,
+        TError,
+        void,
+        TContext
+      > => {
+      return useMutation(getDeleteAcoustidUserKeyMutationOptions(options), queryClient);
     }
 
 export type getBackgroundLoadSettingsResponse200 = {

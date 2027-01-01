@@ -33,12 +33,14 @@ type apiSettingsStore map[string]string
 func (store apiSettingsStore) GetRuntimeSettingsValues(context.Context) (settings.RuntimeSettingsValues, error) {
 	values := maps.Clone(map[string]string(store))
 	_, hasAcoustID := values[settings.AcoustIDApplicationKey]
-	verified := values[settings.AcoustIDApplicationKeyVerifiedKey] == "true"
+	_, hasUser := values[settings.AcoustIDUserKey]
+	verified := values[settings.AcoustIDKeysVerifiedKey] == "true"
 	_, hasGitHub := values[settings.GitHubTokenKey]
 	delete(values, settings.AcoustIDApplicationKey)
-	delete(values, settings.AcoustIDApplicationKeyVerifiedKey)
+	delete(values, settings.AcoustIDKeysVerifiedKey)
+	delete(values, settings.AcoustIDUserKey)
 	delete(values, settings.GitHubTokenKey)
-	return settings.RuntimeSettingsValues{Values: values, HasAcoustIDApplicationKey: hasAcoustID, AcoustIDApplicationKeyVerified: verified, HasGitHubToken: hasGitHub}, nil
+	return settings.RuntimeSettingsValues{Values: values, HasAcoustIDApplicationKey: hasAcoustID, HasAcoustIDUserKey: hasUser, AcoustIDKeysVerified: verified, HasGitHubToken: hasGitHub}, nil
 }
 
 type failingSettingsStore struct {
@@ -84,24 +86,32 @@ func (store apiSettingsStore) Set(_ context.Context, key, value string) error {
 	return nil
 }
 
-func (store apiSettingsStore) SetOrDeleteAcoustIDCredential(_ context.Context, value *string, verified bool) error {
-	if value == nil {
-		delete(store, settings.AcoustIDApplicationKey)
-		delete(store, settings.AcoustIDApplicationKeyVerifiedKey)
-	} else {
-		store[settings.AcoustIDApplicationKey] = *value
-		if verified {
-			store[settings.AcoustIDApplicationKeyVerifiedKey] = "true"
-		} else {
-			delete(store, settings.AcoustIDApplicationKeyVerifiedKey)
-		}
-	}
+func (store apiSettingsStore) ReadAcoustIDCredentials(context.Context) (settings.AcoustIDCredentials, error) {
+	return settings.AcoustIDCredentials{
+		ApplicationKey: store[settings.AcoustIDApplicationKey],
+		UserKey:        store[settings.AcoustIDUserKey],
+		Verified:       store[settings.AcoustIDKeysVerifiedKey] == "true",
+		Revision:       "api-revision",
+	}, nil
+}
+
+func (store apiSettingsStore) SaveAcoustIDCredentials(_ context.Context, _ string, applicationKey, userKey string) error {
+	store[settings.AcoustIDApplicationKey] = applicationKey
+	store[settings.AcoustIDUserKey] = userKey
+	store[settings.AcoustIDKeysVerifiedKey] = "true"
 	return nil
 }
 
-func (store apiSettingsStore) ReadAcoustIDCredential(_ context.Context) (string, bool, string, error) {
-	key, present := store[settings.AcoustIDApplicationKey]
-	return key, present, "test-acoustid-revision", nil
+func (store apiSettingsStore) DeleteAcoustIDApplicationKey(context.Context) error {
+	delete(store, settings.AcoustIDApplicationKey)
+	delete(store, settings.AcoustIDKeysVerifiedKey)
+	return nil
+}
+
+func (store apiSettingsStore) DeleteAcoustIDUserKey(context.Context) error {
+	delete(store, settings.AcoustIDUserKey)
+	delete(store, settings.AcoustIDKeysVerifiedKey)
+	return nil
 }
 
 func (store apiSettingsStore) SetMany(_ context.Context, values map[string]string) error {

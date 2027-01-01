@@ -270,14 +270,18 @@ func (g *IdentificationGroup) IdentifyAcoustID(ctx context.Context, workID, prev
 func (g *IdentificationGroup) enqueueAcoustID(ctx context.Context, capture AcoustIDLookupCapture, key string, explicitRefresh, skipUnconfigured bool, client RiverInserter, options *river.InsertOpts, build AcoustIDOperationBuilder) (*Operation, error) {
 	sourceID := capture.ProviderSourceID
 	if !g.loaded {
-		var exists bool
-		err := g.tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM app_setting WHERE setting_name='acoustid_application_key' AND setting_value<>''),
-			COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='internal_acoustid_config_identity'),''),
-			EXISTS(SELECT 1 FROM provider_source WHERE id=?)`, sourceID).Scan(ctx, &g.configured, &g.revision, &exists)
+		configured, revision, err := readAcoustIDReadiness(ctx, g.tx)
 		if err != nil {
 			return nil, err
 		}
-		if (g.configured || !skipUnconfigured) && !exists {
+		g.configured, g.revision = configured, revision
+		var exists bool
+		if configured {
+			if err := g.tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_source WHERE id=?)`, sourceID).Scan(ctx, &exists); err != nil {
+				return nil, err
+			}
+		}
+		if configured && !exists {
 			source, err := ensureAcoustIDProviderSource(ctx, g.tx)
 			if err != nil {
 				return nil, err

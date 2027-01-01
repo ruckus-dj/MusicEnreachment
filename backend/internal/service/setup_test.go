@@ -361,12 +361,14 @@ func (m *memoryStore) GetRuntimeSettingsValues(context.Context) (settings.Runtim
 	values := maps.Clone(m.data)
 	hasAcoustID := values[settings.AcoustIDApplicationKey] != ""
 	_, hasAcoustIDKey := values[settings.AcoustIDApplicationKey]
-	verified := values[settings.AcoustIDApplicationKeyVerifiedKey] == "true"
+	_, hasUser := values[settings.AcoustIDUserKey]
+	verified := values[settings.AcoustIDKeysVerifiedKey] == "true"
 	_, hasGitHub := values[settings.GitHubTokenKey]
 	delete(values, settings.AcoustIDApplicationKey)
-	delete(values, settings.AcoustIDApplicationKeyVerifiedKey)
+	delete(values, settings.AcoustIDKeysVerifiedKey)
+	delete(values, settings.AcoustIDUserKey)
 	delete(values, settings.GitHubTokenKey)
-	return settings.RuntimeSettingsValues{Values: values, HasAcoustIDApplicationKey: hasAcoustID || hasAcoustIDKey, AcoustIDApplicationKeyVerified: verified, HasGitHubToken: hasGitHub}, nil
+	return settings.RuntimeSettingsValues{Values: values, HasAcoustIDApplicationKey: hasAcoustID || hasAcoustIDKey, HasAcoustIDUserKey: hasUser, AcoustIDKeysVerified: verified, HasGitHubToken: hasGitHub}, nil
 }
 
 func (m *memoryStore) Get(_ context.Context, k string) (string, bool, error) {
@@ -380,24 +382,34 @@ func (m *memoryStore) SetMany(_ context.Context, values map[string]string) error
 	}
 	return nil
 }
-func (m *memoryStore) SetOrDeleteAcoustIDCredential(_ context.Context, value *string, verified bool) error {
-	if value == nil {
-		delete(m.data, settings.AcoustIDApplicationKey)
-		delete(m.data, settings.AcoustIDApplicationKeyVerifiedKey)
-		return nil
-	}
-	m.data[settings.AcoustIDApplicationKey] = *value
-	if verified {
-		m.data[settings.AcoustIDApplicationKeyVerifiedKey] = "true"
-	} else {
-		delete(m.data, settings.AcoustIDApplicationKeyVerifiedKey)
-	}
+func (m *memoryStore) ReadAcoustIDCredentials(context.Context) (settings.AcoustIDCredentials, error) {
+	return settings.AcoustIDCredentials{
+		ApplicationKey: m.data[settings.AcoustIDApplicationKey],
+		UserKey:        m.data[settings.AcoustIDUserKey],
+		Verified:       m.data[settings.AcoustIDKeysVerifiedKey] == "true",
+		Revision:       "memory-revision",
+	}, nil
+}
+
+func (m *memoryStore) SaveAcoustIDCredentials(_ context.Context, _ string, applicationKey, userKey string) error {
+	m.data[settings.AcoustIDApplicationKey] = applicationKey
+	m.data[settings.AcoustIDUserKey] = userKey
+	m.data[settings.AcoustIDKeysVerifiedKey] = "true"
 	return nil
 }
-func (m *memoryStore) ReadAcoustIDCredential(_ context.Context) (string, bool, string, error) {
-	key, present := m.data[settings.AcoustIDApplicationKey]
-	return key, present, "memory-acoustid-revision", nil
+
+func (m *memoryStore) DeleteAcoustIDApplicationKey(context.Context) error {
+	delete(m.data, settings.AcoustIDApplicationKey)
+	delete(m.data, settings.AcoustIDKeysVerifiedKey)
+	return nil
 }
+
+func (m *memoryStore) DeleteAcoustIDUserKey(context.Context) error {
+	delete(m.data, settings.AcoustIDUserKey)
+	delete(m.data, settings.AcoustIDKeysVerifiedKey)
+	return nil
+}
+
 func (m *memoryStore) SetIfAbsent(_ context.Context, k, v string) (string, error) {
 	if x, ok := m.data[k]; ok {
 		return x, nil
@@ -431,10 +443,10 @@ func (m *memoryStore) InitializePlatform(_ context.Context, goos, goarch string)
 	return persistedOS, persistedArch, true, nil
 }
 
-type acoustIDVerifierFunc func(context.Context, string) error
+type acoustIDVerifierFunc func(context.Context, string, string) error
 
-func (f acoustIDVerifierFunc) VerifyApplicationKey(ctx context.Context, key string) error {
-	return f(ctx, key)
+func (f acoustIDVerifierFunc) VerifyKeys(ctx context.Context, key, user string) error {
+	return f(ctx, key, user)
 }
 
 func TestSetAcoustIDApplicationKeyVerifiesBeforeReplacing(t *testing.T) {
@@ -442,12 +454,14 @@ func TestSetAcoustIDApplicationKeyVerifiesBeforeReplacing(t *testing.T) {
 	store := newMemoryStore()
 	registry := settings.New(store, nil)
 	legacy := "legacy-application-key"
-	if err := store.SetOrDeleteAcoustIDCredential(ctx, &legacy, false); err != nil {
-		t.Fatal(err)
-	}
+	store.data[settings.AcoustIDApplicationKey] = legacy
+	store.data[settings.AcoustIDUserKey] = "saved-user"
 	var checkedKeys []string
 	setup := NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil).
-		WithAcoustIDVerifier(acoustIDVerifierFunc(func(_ context.Context, key string) error {
+		WithAcoustIDVerifier(acoustIDVerifierFunc(func(_ context.Context, key, user string) error {
+			if user != "saved-user" {
+				t.Fatal("missing saved partner")
+			}
 			checkedKeys = append(checkedKeys, key)
 			switch key {
 			case "rejected-application-key":
@@ -458,43 +472,43 @@ func TestSetAcoustIDApplicationKeyVerifiesBeforeReplacing(t *testing.T) {
 			return nil
 		}))
 
-	if err := setup.SetAcoustIDApplicationKey(ctx, "rejected-application-key"); !errors.Is(err, ErrAcoustIDKeyRejected) {
+	if err := setup.SetAcoustIDKeys(ctx, new("rejected-application-key"), nil); !errors.Is(err, ErrAcoustIDKeyRejected) {
 		t.Fatalf("rejected key error = %v, want ErrAcoustIDKeyRejected", err)
 	}
-	if err := setup.SetAcoustIDApplicationKey(ctx, "unavailable-application-key"); !errors.Is(err, ErrAcoustIDKeyValidationUnavailable) {
+	if err := setup.SetAcoustIDKeys(ctx, new("unavailable-application-key"), nil); !errors.Is(err, ErrAcoustIDKeyValidationUnavailable) {
 		t.Fatalf("unavailable verification error = %v, want ErrAcoustIDKeyValidationUnavailable", err)
 	}
-	if err := setup.SetAcoustIDApplicationKey(ctx, "   "); err == nil {
+	if err := setup.SetAcoustIDKeys(ctx, new("   "), nil); err == nil {
 		t.Fatal("whitespace-only key was accepted")
 	}
-	key, present, _, err := registry.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || key != legacy {
-		t.Fatalf("credential after failed verification = (%q,%t), err=%v; want unchanged legacy key", key, present, err)
+	pair, err := registry.ReadAcoustIDCredentials(ctx)
+	if err != nil || pair.Ready() || pair.ApplicationKey != legacy {
+		t.Fatalf("credential after failed verification = (%q,%t), err=%v; want unchanged legacy key", pair.ApplicationKey, pair.Ready(), err)
 	}
 	if verified, err := registry.ReadRuntimeSettings(ctx); err != nil {
 		t.Fatal(err)
-	} else if verified.AcoustIDApplicationKeyVerified {
+	} else if verified.AcoustIDKeysVerified {
 		t.Fatal("legacy key gained a verification checkmark")
 	}
 
 	replacement := " replacement-application-key "
-	if err := setup.SetAcoustIDApplicationKey(ctx, replacement); err != nil {
+	if err := setup.SetAcoustIDKeys(ctx, &replacement, nil); err != nil {
 		t.Fatalf("verified replacement: %v", err)
 	}
 	if len(checkedKeys) != 3 || checkedKeys[len(checkedKeys)-1] != replacement {
 		t.Fatalf("verified keys = %q, want exact replacement last", checkedKeys)
 	}
-	key, present, _, err = registry.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || key != replacement {
-		t.Fatalf("saved credential = (%q,%t), err=%v; want exact supplied replacement", key, present, err)
+	pair, err = registry.ReadAcoustIDCredentials(ctx)
+	if err != nil || !pair.Ready() || pair.ApplicationKey != replacement {
+		t.Fatalf("saved credential = (%q,%t), err=%v; want exact supplied replacement", pair.ApplicationKey, pair.Ready(), err)
 	}
 	runtimeSettings, err := registry.ReadRuntimeSettings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !runtimeSettings.HasAcoustIDApplicationKey || !runtimeSettings.AcoustIDApplicationKeyVerified {
+	if !runtimeSettings.HasAcoustIDApplicationKey || !runtimeSettings.AcoustIDKeysVerified {
 		t.Fatalf("runtime settings = has:%t verified:%t, want verified replacement",
-			runtimeSettings.HasAcoustIDApplicationKey, runtimeSettings.AcoustIDApplicationKeyVerified)
+			runtimeSettings.HasAcoustIDApplicationKey, runtimeSettings.AcoustIDKeysVerified)
 	}
 }
 
@@ -503,10 +517,10 @@ func TestSetAcoustIDApplicationKeyWithoutVerifierDoesNotSave(t *testing.T) {
 	store := newMemoryStore()
 	registry := settings.New(store, nil)
 	setup := NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil)
-	if err := setup.SetAcoustIDApplicationKey(ctx, "candidate-application-key"); !errors.Is(err, ErrAcoustIDKeyValidationUnavailable) {
+	if err := setup.SetAcoustIDKeys(ctx, new("candidate-application-key"), new("candidate-user")); !errors.Is(err, ErrAcoustIDKeyValidationUnavailable) {
 		t.Fatalf("missing verifier error = %v, want ErrAcoustIDKeyValidationUnavailable", err)
 	}
-	if _, present, _, err := registry.ReadAcoustIDCredential(ctx); err != nil || present {
-		t.Fatalf("credential presence = %t, err=%v; want absent", present, err)
+	if pair, err := registry.ReadAcoustIDCredentials(ctx); err != nil || pair.ApplicationKey != "" || pair.UserKey != "" {
+		t.Fatal("unexpected saved credentials")
 	}
 }

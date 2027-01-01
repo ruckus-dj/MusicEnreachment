@@ -97,9 +97,6 @@ const english = {
   lrclibLyrics: "LRCLIB lyrics",
   enabledAvailableForSearch: "Enabled — available for search",
   disabled: "Disabled",
-  acoustid: "AcoustID",
-  keySet: "Key is set",
-  keyNotSetOptional: "Key is not set (optional)",
   technicalDetails: "Technical details",
   platform: "Platform",
   toolsDirectorySummary: "Tools directory",
@@ -110,17 +107,11 @@ const english = {
   nextStep:
     "Next: add a music source and start a scan. Import does not start automatically.",
   loadingToolsState: "Could not load tool status.",
-  saveKeyError: "Could not save the AcoustID key.",
-  acoustidKeyRejected:
-    "AcoustID rejected this application key. Check the key and try again.",
-  acoustidCheckUnavailable:
-    "Could not verify the key with AcoustID. Try again later.",
   toolCatalogRefresh: "Refresh catalog",
   confirmOverwrite: "Overwrite only these files:",
   confirmOverwriteButton: "Confirm overwrite",
   startingToolDownload: "Starting tool download…",
   cancel: "Cancel",
-  hidden: "[hidden]",
   multipleReadyTools:
     "Multiple ready versions of a package were found. Initial tool setup has stopped. Do not delete or switch versions; ask an administrator to inspect the setup state.",
   readyVersionExists: "A ready version of this package already exists.",
@@ -244,9 +235,6 @@ const russian: SetupMessages = {
   lrclibLyrics: "Тексты LRCLIB",
   enabledAvailableForSearch: "Включены — доступны для поиска",
   disabled: "Выключены",
-  acoustid: "AcoustID",
-  keySet: "Ключ задан",
-  keyNotSetOptional: "Ключ не задан (необязательно)",
   technicalDetails: "Технические сведения",
   platform: "Платформа",
   toolsDirectorySummary: "Каталог инструментов",
@@ -257,17 +245,11 @@ const russian: SetupMessages = {
   nextStep:
     "Следующий шаг: добавьте источник музыки и запустите сканирование. Импорт не запускается автоматически.",
   loadingToolsState: "Не удалось загрузить состояние инструментов.",
-  saveKeyError: "Не удалось сохранить ключ AcoustID.",
-  acoustidKeyRejected:
-    "AcoustID отклонил этот ключ приложения. Проверьте ключ и повторите попытку.",
-  acoustidCheckUnavailable:
-    "Не удалось проверить ключ через API AcoustID. Повторите попытку позже.",
   toolCatalogRefresh: "Обновить каталог",
   confirmOverwrite: "Перезапись только следующих файлов:",
   confirmOverwriteButton: "Подтвердить перезапись",
   startingToolDownload: "Запуск загрузки инструмента…",
   cancel: "Отмена",
-  hidden: "[скрыто]",
   multipleReadyTools:
     "Найдено несколько готовых версий одного пакета. Первичная настройка инструментов остановлена. Не удаляйте и не переключайте версии; обратитесь к администратору для проверки состояния настройки.",
   readyVersionExists: "Для этого пакета уже есть готовая версия.",
@@ -300,7 +282,7 @@ export type SetupFeedback =
       key: SetupMessageKey;
       values?: Record<string, string | number>;
     }
-  | { kind: "diagnostic"; text: string; secret?: string };
+  | { kind: "diagnostic"; text: string };
 
 class SetupMessageError extends Error {
   constructor(readonly feedback: SetupFeedback) {
@@ -336,11 +318,10 @@ export function setupHttpError(response: {
 export function setupFeedback(
   reason: unknown,
   fallbackKey: SetupMessageKey,
-  secret?: string,
 ): SetupFeedback {
   if (reason instanceof SetupMessageError) return reason.feedback;
   if (reason instanceof Error)
-    return { kind: "diagnostic", text: reason.message, secret };
+    return { kind: "diagnostic", text: reason.message };
   if (
     typeof reason === "object" &&
     reason !== null &&
@@ -369,9 +350,7 @@ export function setupFeedbackText(
       },
     );
   }
-  return feedback.secret
-    ? feedback.text.replaceAll(feedback.secret, setupMessages[locale].hidden)
-    : feedback.text;
+  return feedback.text;
 }
 
 export type { SetupMessageKey };

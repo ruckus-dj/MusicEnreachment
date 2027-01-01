@@ -50,6 +50,7 @@ const settings: SetupStateBody["settings"] = {
   source_file_concurrency: 4,
   matching_pair_threshold: 0.7,
   has_acoustid_application_key: false,
+  has_acoustid_user_key: false,
   has_github_token: false,
 };
 function state(
@@ -1177,67 +1178,86 @@ describe("SetupManager", () => {
     expect(window.location.hash).toBe("#/setup?step=publication");
   });
 
-  it("masks an existing AcoustID key and shows verification only after an accepted save", async () => {
+  it("adds a user key to a stored client and deletes each independently", async () => {
     let current = state({ ...installed, has_acoustid_application_key: true });
-    const keyURL = "/api/settings/acoustid/application-key";
-    const rejected = "rejected-test-key";
-    const accepted = "accepted-test-key";
     const checked = vi.fn();
+    const personal = "synthetic-personal";
+    let status = 422;
     server.use(
       http.get("/api/setup", () => HttpResponse.json(current)),
-      http.put(keyURL, async ({ request }) => {
-        const { key } = (await request.json()) as { key: string };
-        checked(key);
-        if (key === rejected) {
-          return HttpResponse.json(
-            { detail: "invalid API key" },
-            { status: 422 },
-          );
+      http.put("/api/settings/acoustid/keys", async ({ request }) => {
+        checked(await request.json());
+        if (status !== 204) {
+          return HttpResponse.json({ detail: personal }, { status });
         }
         current = state({
           ...installed,
           has_acoustid_application_key: true,
-          acoustid_application_key_verified: true,
+          has_acoustid_user_key: true,
+          acoustid_keys_verified: true,
         });
+        return new HttpResponse(null, { status });
+      }),
+      http.delete("/api/settings/acoustid/user-key", () => {
+        current = state({ ...installed, has_acoustid_application_key: true });
         return new HttpResponse(null, { status: 204 });
       }),
-      http.delete(keyURL, () => {
+      http.delete("/api/settings/acoustid/application-key", () => {
         current = state(installed);
         return new HttpResponse(null, { status: 204 });
       }),
     );
     setSetupHash("publication");
-    const field = () => screen.getByLabelText("Ключ приложения AcoustID");
-    const verified = { name: "Ключ AcoustID проверен." };
+    const client = () => screen.getByLabelText("Ключ приложения AcoustID");
+    const user = () => screen.getByLabelText("Личный ключ AcoustID");
+    const verified = "Ключи AcoustID проверены.";
     const first = renderSetup(current);
-    expect(field()).toHaveValue("");
-    expect(field().getAttribute("placeholder")).toMatch(/^•+$/);
-    expect(screen.queryByRole("img", verified)).not.toBeInTheDocument();
+    expect(client()).toHaveValue("");
+    expect(client().getAttribute("placeholder")).toMatch(/^•+$/);
+    expect(screen.queryByText(verified)).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Получить личный ключ AcoustID" }),
+    ).toHaveAttribute("href", "https://acoustid.org/api-key");
 
-    fireEvent.change(field(), { target: { value: rejected } });
-    await click("Сохранить ключ");
-    await waitFor(() =>
-      expect(field()).toHaveAttribute("aria-invalid", "true"),
-    );
-    expect(field()).toHaveAccessibleDescription(/AcoustID отклонил/);
-    expect(field()).toHaveValue(rejected);
-    expect(screen.queryByText("invalid API key")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Удалить ключ" })).toBeEnabled();
+    fireEvent.change(user(), { target: { value: personal } });
+    for (const [code, message] of [
+      [422, /AcoustID требует действующую пару/],
+      [409, /Настройки изменились/],
+      [502, /Проверка AcoustID временно недоступна/],
+    ] as const) {
+      status = code;
+      await click("Сохранить ключи AcoustID");
+      await waitFor(() => expect(user()).toHaveAccessibleDescription(message));
+      expect(user()).toHaveValue(personal);
+      expect(checked).toHaveBeenLastCalledWith({ user_key: personal });
+      if (code === 422) expect(user()).toHaveAttribute("aria-invalid", "true");
+      expect(
+        screen.getByRole("button", {
+          name: "Удалить ключ приложения AcoustID",
+        }),
+      ).toBeEnabled();
+      expect(document.body.textContent).not.toContain(personal);
+      expect(screen.queryByText(verified)).toBeNull();
+    }
 
-    fireEvent.change(field(), { target: { value: accepted } });
-    await click("Сохранить ключ");
-    expect(await screen.findByRole("img", verified)).toBeInTheDocument();
-    expect(checked.mock.calls).toEqual([[rejected], [accepted]]);
-    expect(field()).toHaveValue("");
-    expect(field()).not.toHaveAttribute("aria-invalid");
+    status = 204;
+    await click("Сохранить ключи AcoustID");
+    expect(await screen.findByText(verified)).toBeInTheDocument();
+    expect(checked).toHaveBeenCalledTimes(4);
+    expect(checked).toHaveBeenLastCalledWith({ user_key: personal });
+    expect(user()).toHaveValue("");
+    expect(user()).not.toHaveAttribute("aria-invalid");
     first.unmount();
 
     renderSetup(current);
-    expect(field()).toHaveValue("");
-    expect(screen.getByRole("img", verified)).toBeInTheDocument();
-    await click("Удалить ключ");
-    await waitFor(() => expect(field()).not.toHaveAttribute("placeholder"));
-    expect(screen.queryByRole("img", verified)).not.toBeInTheDocument();
+    expect(user().getAttribute("placeholder")).toMatch(/^•+$/);
+    expect(screen.getByText(verified)).toBeInTheDocument();
+    await click("Удалить личный ключ AcoustID");
+    await waitFor(() => expect(user()).not.toHaveAttribute("placeholder"));
+    expect(client().getAttribute("placeholder")).toMatch(/^•+$/);
+    expect(screen.queryByText(verified)).toBeNull();
+    await click("Удалить ключ приложения AcoustID");
+    await waitFor(() => expect(client()).not.toHaveAttribute("placeholder"));
   });
 
   it("never persists entered secrets across a remount", async () => {
@@ -1255,10 +1275,14 @@ describe("SetupManager", () => {
     server.use(http.get("/api/setup", () => HttpResponse.json(current)));
     setSetupHash("publication");
     const secret = "acoustid-secret-value-93f2";
+    const personal = "synthetic-user-draft";
     const password = "musicbrainz-url-password-93f2";
     const endpoint = "https://musicbrainz.example.org";
 
     const first = renderSetup(current);
+    fireEvent.change(screen.getByLabelText("Личный ключ AcoustID"), {
+      target: { value: personal },
+    });
     fireEvent.change(screen.getByLabelText("Ключ приложения AcoustID"), {
       target: { value: secret },
     });
@@ -1277,6 +1301,7 @@ describe("SetupManager", () => {
           const key = storage.key(index);
           const stored = key === null ? "" : storage.getItem(key);
           expect(stored).not.toContain(secret);
+          expect(stored).not.toContain(personal);
           expect(stored).not.toContain(password);
         }
       }
@@ -1285,6 +1310,7 @@ describe("SetupManager", () => {
 
     renderSetup(current);
     expect(screen.getByLabelText("Ключ приложения AcoustID")).toHaveValue("");
+    expect(screen.getByLabelText("Личный ключ AcoustID")).toHaveValue("");
     expect(window.location.hash).toBe("#/setup?step=publication");
   });
 

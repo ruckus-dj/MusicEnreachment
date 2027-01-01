@@ -536,20 +536,20 @@ it("keeps AcoustID verification, source pins and published matches independent a
   fireEvent.click(screen.getByRole("tab", { name: "Providers" }));
   const key = screen.getByLabelText("AcoustID application key");
   fireEvent.change(key, { target: { value: "write-only-demo-key" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save AcoustID key" }));
+  fireEvent.change(screen.getByLabelText("AcoustID user key"), {
+    target: { value: "personal-demo-key" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save AcoustID keys" }));
 
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
-      acoustIDVerified: true,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: true,
     }),
   );
   expect(key).toHaveValue("");
-  expect(
-    screen.getByText(
-      "The key is saved. Its value cannot be read from settings.",
-    ),
-  ).toBeInTheDocument();
+  expect(screen.getByText("AcoustID keys verified.")).toBeInTheDocument();
 
   const publish = vi.fn<(release: OriginalRelease) => boolean>(() => true);
   let artists = originalArtists;
@@ -1203,7 +1203,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
   expect(current.preferences?.order?.covers?.[0]).toBe("Sleeve");
   expect(current.lrclibEnabled).toBe(false);
   expect(current.hasAcoustIDApplicationKey).toBe(true);
-  expect(current.acoustIDVerified).toBe(true);
+  expect(current.acoustIDKeysVerified).toBe(true);
 
   const save = vi.fn<
     (before: OriginalRelease[], next: OriginalRelease[]) => boolean
@@ -3335,11 +3335,14 @@ it("keeps AcoustID verification, source pins and published matches independent a
   expect(maps().pins["north-t1"]).toBe(originalPin);
   expect(retained.tracks).toBe(previousTracks);
 
-  fireEvent.click(screen.getByRole("button", { name: "Delete AcoustID key" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Delete AcoustID application key" }),
+  );
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: false,
-      acoustIDVerified: false,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: false,
     }),
   );
 });

@@ -21,9 +21,9 @@ import { SettingsManagedPackageCards } from "./SettingsManagedPackageCards";
 import { SettingsOutputResetDialog } from "./SettingsOutputResetDialog";
 import { SettingsPageFrame } from "./SettingsPageFrame";
 import {
-  SettingsProvidersPanel,
-  type SettingsProvidersPanelModel,
-} from "./SettingsProvidersPanel";
+  SettingsProvidersSection,
+  type SettingsProvidersSectionProps,
+} from "./SettingsProvidersSection";
 import { SettingsTabPanel, SettingsTabs } from "./SettingsTabs";
 import {
   SettingsTokenOutlet,
@@ -144,9 +144,9 @@ export type SettingsScreenTabsViewProps = {
     work: SaveCommandField<SettingsFolders["work"]>;
   };
   tools: SettingsToolsTabViewProps;
-  providers: Omit<SettingsProvidersPanelModel, "actions"> & {
+  providers: Omit<SettingsProvidersSectionProps, "actions"> & {
     actions: Omit<
-      SettingsProvidersPanelModel["actions"],
+      SettingsProvidersSectionProps["actions"],
       "onSaveAndCheckMusicBrainz"
     > & {
       onSaveAndCheckMusicBrainz: SettingsCommand;
@@ -690,7 +690,7 @@ export function SettingsScreenView({
               </section>
             </SettingsTabPanel>
             <SettingsTabPanel id="providers" forceMount>
-              <SettingsProvidersPanel
+              <SettingsProvidersSection
                 {...ready.tabs.providers}
                 actions={{
                   ...ready.tabs.providers.actions,

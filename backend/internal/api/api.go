@@ -16,7 +16,7 @@ func New(router chi.Router) huma.API {
 
 func redactAcoustIDKeyErrors(ctx huma.Context, status string, response any) (any, error) {
 	operation := ctx.Operation().OperationID
-	if operation != "set-acoustid-application-key" && operation != "set-github-token" || len(status) != 3 || status[0] != '4' {
+	if operation != "set-acoustid-application-key" && operation != "set-acoustid-keys" && operation != "set-github-token" || len(status) != 3 || status[0] != '4' {
 		return response, nil
 	}
 	errorResponse, ok := response.(*huma.ErrorModel)
@@ -29,7 +29,7 @@ func redactAcoustIDKeyErrors(ctx huma.Context, status string, response any) (any
 	if operation == "set-github-token" {
 		errorResponse.Detail = "invalid GitHub token request"
 	} else {
-		errorResponse.Detail = "invalid AcoustID application key request"
+		errorResponse.Detail = "invalid AcoustID credentials request"
 	}
 	errorResponse.Errors = nil
 	return errorResponse, nil

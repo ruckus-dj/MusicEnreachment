@@ -48,7 +48,7 @@ function metadata(view: ReturnType<typeof renderSetup>["view"]) {
 }
 
 function acoustID(view: ReturnType<typeof renderSetup>["view"]) {
-  const commands = metadata(view).acoustIDCommands;
+  const commands = metadata(view).acoustID;
   if (!commands) throw new Error("Missing AcoustID commands");
   return commands;
 }
@@ -189,21 +189,22 @@ it("rejects persisted proof for a different configuration", () => {
 it("shows no AcoustID tick for a saved key that was never checked", () => {
   const { view } = renderSetup({ hasAcoustIDApplicationKey: true });
 
-  expect(acoustID(view).hasKey).toBe(true);
+  expect(acoustID(view).hasApplication).toBe(true);
   expect(acoustID(view).verified).toBe(false);
 });
 
 it("mocks a successful AcoustID check without returning the credential", () => {
-  const { view, onSettings } = renderSetup({
-    hasAcoustIDApplicationKey: true,
-    acoustIDVerified: true,
-  });
+  const { view, onSettings } = renderSetup({ hasAcoustIDApplicationKey: true });
 
-  act(() => expect(acoustID(view).save("write-only-key")).toBe(true));
+  act(() => {
+    expect(acoustID(view).write({ user_key: "write-only-key" })).toBe("saved");
+  });
+  expect(JSON.stringify(onSettings.mock.calls)).not.toContain("write-only-key");
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
-      acoustIDVerified: true,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: true,
     }),
   );
   expect(acoustID(view).verified).toBe(true);
@@ -214,15 +215,19 @@ it("mocks a successful AcoustID check without returning the credential", () => {
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
-      acoustIDVerified: true,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: true,
     }),
   );
 
-  act(() => acoustID(view).remove());
+  act(() => {
+    acoustID(view).write("application");
+  });
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: false,
-      acoustIDVerified: false,
+      hasAcoustIDUserKey: true,
+      acoustIDKeysVerified: false,
     }),
   );
   expect(acoustID(view).verified).toBe(false);
