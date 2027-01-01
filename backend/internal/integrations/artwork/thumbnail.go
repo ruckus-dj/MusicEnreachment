@@ -103,7 +103,7 @@ func ThumbnailSized(ctx context.Context, inputPath, outputPath string, maxDimens
 	if err := errors.Join(copyErr, closeInputErr, closeStagedErr); err != nil {
 		return fmt.Errorf("stage thumbnail input: %w", err)
 	}
-	_, copiedWidth, copiedHeight, err := inspectImagePath(privateInput)
+	copiedFormat, copiedWidth, copiedHeight, err := inspectImagePath(privateInput)
 	if err != nil {
 		return fmt.Errorf("inspect staged thumbnail input: %w", err)
 	}
@@ -143,7 +143,11 @@ func ThumbnailSized(ctx context.Context, inputPath, outputPath string, maxDimens
 	defer C.free(unsafe.Pointer(cInput))
 	defer C.free(unsafe.Pointer(cOutput))
 	message := make([]C.char, 2048)
-	result := C.artwork_vips_thumbnail(cInput, cOutput, C.int(maxDimension), &message[0], C.size_t(len(message)))
+	var checkPNG C.int
+	if copiedFormat == "png" {
+		checkPNG = 1
+	}
+	result := C.artwork_vips_thumbnail(cInput, cOutput, C.int(maxDimension), checkPNG, &message[0], C.size_t(len(message)))
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const persistencePackage =
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence";
+const jobsPackage = "github.com/ruckus/MusicEnreachment/backend/internal/jobs";
 const shardCount = 2;
 const integrationTag = "-tags=integration";
 const topLevelPrefixes = ["Test", "Example", "Fuzz"];
@@ -131,8 +132,8 @@ export function main(spawn = spawnSync, platform = process.platform) {
 
 	// Discovery must succeed, but a failed suite shouldn't hide later failures.
 	let exitCode = 0;
-	function runSuite(args) {
-		run("go", ["test", ...testFlags, ...args], {
+	function runSuite(args, flags = testFlags) {
+		run("go", ["test", ...flags, ...args], {
 			spawn,
 			exit: (code) => {
 				exitCode ||= code;
@@ -140,10 +141,23 @@ export function main(spawn = spawnSync, platform = process.platform) {
 		});
 	}
 
-	const otherPackages = packages.filter((pkg) => pkg !== persistencePackage);
+	// Keep the real River scenarios and their deadlines. On macOS, avoid
+	// competing with other packages while the jobs suite drives PostgreSQL.
+	const isolateJobs = platform === "darwin";
+	if (isolateJobs) {
+		if (!packages.includes(jobsPackage)) {
+			throw new Error(`go list did not include required package ${jobsPackage}`);
+		}
+		runSuite([jobsPackage], [
+			integrationTag, "-count=1", "-p", "8", "-parallel", "2", "-timeout=10m",
+		]);
+	}
+	const otherPackages = packages.filter(
+		(pkg) => pkg !== persistencePackage && !(isolateJobs && pkg === jobsPackage),
+	);
 	if (otherPackages.length > 0) {
 		console.log(
-			`Testing ${otherPackages.length} non-persistence backend packages once`,
+			`Testing ${otherPackages.length} remaining backend packages once`,
 		);
 		runSuite(otherPackages);
 	}

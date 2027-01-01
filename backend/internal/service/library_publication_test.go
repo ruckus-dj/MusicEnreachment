@@ -43,11 +43,12 @@ func (repository *libraryPublicationsTestRepository) AdmitLyricsRewrite(_ contex
 
 type libraryPublicationsTestSettings struct {
 	activeID string
+	output   string
 	enabled  bool
 }
 
 func (runtime libraryPublicationsTestSettings) ReadRuntimeSettings(context.Context) (settings.RuntimeSettings, error) {
-	return settings.RuntimeSettings{ActiveFFmpegInstallation: runtime.activeID, LRCLIBEnabled: runtime.enabled, OutputDirectory: "/output"}, nil
+	return settings.RuntimeSettings{ActiveFFmpegInstallation: runtime.activeID, LRCLIBEnabled: runtime.enabled, OutputDirectory: runtime.output}, nil
 }
 
 type libraryPublicationsTestRiver struct{}
@@ -370,5 +371,5 @@ func publicationTestDependencies(t *testing.T, projection *persistence.LibraryPu
 	repository := &libraryPublicationsTestRepository{projection: projection, installation: &persistence.ToolInstallation{
 		ID: id, PackageKind: string(tools.PackageFFmpeg), PlatformGOOS: "darwin", PlatformGOARCH: "arm64", RelativePath: "ffmpeg/7", Version: "ffmpeg 7.0 + ffprobe 7.0", State: "ready", VerifiedAt: &verifiedAt, ExecutableVerificationOutput: versions,
 	}}
-	return repository, libraryPublicationsTestSettings{activeID: id.String()}
+	return repository, libraryPublicationsTestSettings{activeID: id.String(), output: t.TempDir()}
 }

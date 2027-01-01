@@ -36,8 +36,7 @@ func (f automaticAlbumPositionAdmitFunc) AdmitAutomaticAlbumPosition(ctx context
 
 func TestAutomaticAlbumPositionWaitCommittedSnoozePostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	repo := persistence.NewSetupManagerRepository(db)
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
@@ -75,6 +74,9 @@ func TestAutomaticAlbumPositionWaitCommittedSnoozePostgreSQL(t *testing.T) {
 	}
 	events, unsubscribe := client.Subscribe(river.EventKindJobSnoozed, river.EventKindJobFailed)
 	defer unsubscribe()
+	// Measure the real River delivery and wake, excluding database setup.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	func() {
 		if err := client.Start(ctx); err != nil {
 			t.Fatal(err)

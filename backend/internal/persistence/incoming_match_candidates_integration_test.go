@@ -111,7 +111,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun.DB, paths []string, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
 	t.Helper()
 	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/incoming-match-candidates")
+	root := createInventoryRoot(t, ctx, inventory, t.TempDir())
 	root.ProcessingMode = service.SourceProcessingModeStaged
 	if _, err := db.NewUpdate().Model((*persistence.SourceRoot)(nil)).Set("processing_mode = ?", root.ProcessingMode).Where("id = ?", root.ID).Exec(ctx); err != nil {
 		t.Fatalf("set staged fixture processing mode: %v", err)

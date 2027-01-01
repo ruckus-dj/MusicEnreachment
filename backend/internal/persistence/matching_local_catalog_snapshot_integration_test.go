@@ -21,6 +21,22 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// A NOWAIT round trip can fit in one monotonic clock tick on Windows.
+// Advance the real clock inside the observed SQL interval, keeping both
+// the PostgreSQL contention and the strict interval assertions intact.
+type localGuardTickHook struct{}
+
+func (localGuardTickHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if guard, ok := ctx.Value(localProviderGuardKey{}).(*localProviderGuard); ok && guard.begin != 0 && guard.end == 0 {
+		for localProviderTime() == guard.begin {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return ctx
+}
+
+func (localGuardTickHook) AfterQuery(context.Context, *bun.QueryEvent) {}
+
 func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -163,6 +179,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	// Keep the successful validator open while a second connection tries it.
 	t.Run("empty Local validators contend on provider", func(t *testing.T) {
 		ctx := t.Context()
+		db := db.WithQueryHook(localGuardTickHook{})
 		group, other := uuid.New(), uuid.New()
 		target := json.RawMessage(`{"schema_version":1}`)
 		for _, id := range []uuid.UUID{group, other} {
@@ -248,7 +265,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 			begin, hasBegin := conflict["begin_sql_ns"].(float64)
 			end, hasEnd := conflict["end_sql_ns"].(float64)
 			if !hasBegin || !hasEnd || begin >= end {
-				t.Fatal("lost the Local conflict interval")
+				t.Fatalf("lost the Local conflict interval: begin=%v end=%v", conflict["begin_sql_ns"], conflict["end_sql_ns"])
 			}
 			return begin, end
 		}

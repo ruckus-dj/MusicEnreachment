@@ -10,6 +10,6 @@ enum artwork_thumbnail_result {
 	ARTWORK_THUMBNAIL_UNUSABLE = 2,
 };
 
-int artwork_vips_thumbnail(const char *input_path, const char *output_path, int max_dimension, char *error, size_t error_size);
+int artwork_vips_thumbnail(const char *input_path, const char *output_path, int max_dimension, int check_png, char *error, size_t error_size);
 
 #endif

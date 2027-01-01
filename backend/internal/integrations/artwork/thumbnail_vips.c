@@ -10,7 +10,34 @@
 #define O_BINARY 0
 #endif
 
-int artwork_vips_thumbnail(const char *input_path, const char *output_path, int max_dimension, char *error, size_t error_size) {
+/* A successful lazy thumbnail save is not proof that every source row
+ * decoded. Pull the private PNG synchronously, one bounded strip at a time.
+ * Leave orientation, resizing and output encoding to the usual pipeline. */
+static int check_png_rows(const char *path) {
+	VipsImage *image = NULL;
+	if (vips_pngload(path, &image, "access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", VIPS_FAIL_ON_ERROR, NULL) != 0)
+		return -1;
+
+	VipsRegion *region = vips_region_new(image);
+	int result = -1;
+	if (region != NULL) {
+		const int width = vips_image_get_width(image);
+		const int height = vips_image_get_height(image);
+		for (int top = 0; top < height; top += 16) {
+			VipsRect strip = { 0, top, width, MIN(16, height - top) };
+			if (vips_region_prepare(region, &strip) != 0)
+				goto done;
+		}
+		result = 0;
+	}
+done:
+	VIPS_UNREF(region);
+	VIPS_UNREF(image);
+	return result;
+}
+
+int artwork_vips_thumbnail(const char *input_path, const char *output_path, int max_dimension, int check_png, char *error, size_t error_size) {
 	int output_fd = -1;
 	int close_result;
 	VipsTarget *target = NULL;
@@ -36,6 +63,9 @@ int artwork_vips_thumbnail(const char *input_path, const char *output_path, int 
 	}
 
 	errno = 0;
+	if (check_png && check_png_rows(input_path) != 0)
+		goto failed;
+	errno = 0;
 	if (vips_thumbnail(input_path, &thumbnail, max_dimension,
 		"height", max_dimension,
 		"size", VIPS_SIZE_DOWN,
@@ -48,6 +78,7 @@ int artwork_vips_thumbnail(const char *input_path, const char *output_path, int 
 			goto done;
 		}
 	}
+failed:
 	/* PNG encoding drives the lazy decoder, so decode errors can surface here. */
 	switch (errno) {
 	case ENOSPC:

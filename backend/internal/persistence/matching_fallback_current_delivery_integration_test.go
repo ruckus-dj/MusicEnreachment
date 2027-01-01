@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivertype"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -2053,6 +2054,8 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 		var state string
 		var attempt int
 		var due time.Time
+		var notifiedID int64
+		var notifiedAttempt int
 		defer func() {
 			if t.Failed() {
 				t.Logf("artist job=%d predecessor=%d state=%s attempt=%d due=%s searches=%d lookups=%d pages=%d",
@@ -2061,10 +2064,24 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 		}()
 		for {
 			var next int64
-			if err := f.db.NewRaw(`SELECT state,attempt,scheduled_at,coalesce((metadata->>'mb_successor')::bigint,0)
+			var ready bool
+			if err := f.db.NewRaw(`SELECT state,attempt,scheduled_at,coalesce((metadata->>'mb_successor')::bigint,0),
+				scheduled_at<=clock_timestamp() AND (? OR attempt>0 OR EXISTS (SELECT FROM provider_musicbrainz_delivery d
+					WHERE d.job_id=river_job.id AND d.obligation=river_job.metadata->>'mb_scope'
+					AND d.state='pending' AND d.scheduled_at<=clock_timestamp()))
 				FROM river_job WHERE id=? AND kind=? AND queue=? AND NOT jsonb_exists(metadata,'artist_catalog_outage')`,
-				id, (persistence.FallbackArtistCatalogArgs{}).Kind(), persistence.MusicBrainzFetchQueue).Scan(ctx, &state, &attempt, &due, &next); err != nil {
+				predecessor == 0, id, (persistence.FallbackArtistCatalogArgs{}).Kind(), persistence.MusicBrainzFetchQueue).Scan(ctx, &state, &attempt, &due, &next, &ready); err != nil {
 				t.Fatalf("read artist job %d: %v", id, err)
+			}
+			// The fixture's SQL transitions below do not notify River. Wake
+			// its producer once per due execution, including a scheduler race.
+			if state == "available" && ready && (id != notifiedID || attempt != notifiedAttempt) {
+				if err := workers.Driver().GetExecutor().NotifyMany(ctx, &riverdriver.NotifyManyParams{
+					Schema: workers.Schema(), Topic: "river_insert", Payload: []string{`{"queue":"` + persistence.MusicBrainzFetchQueue + `"}`},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				notifiedID, notifiedAttempt = id, attempt
 			}
 			// Avoid a five-second scheduler tick per continuation or restart.
 			// JobRetry would rewrite scheduled_at. Only make an already due,

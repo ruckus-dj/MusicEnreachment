@@ -525,34 +525,36 @@ func TestSelfHostedRateWaitCancellationDoesNotHoldGate(t *testing.T) {
 }
 
 func TestSharedSelfHostedRateGateDoesNotDelayFirstRequestAndKeepsBudgetOnConfigure(t *testing.T) {
-	gate := new(SelfHostedRateGate)
-	gate.Configure(0.04)
-	started := time.Now()
-	if err := gate.Wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed > 20*time.Millisecond {
-		t.Fatalf("first request was delayed: %s", elapsed)
-	}
-	// Runtime changes update the delay but must not reset the already reserved
-	// next request slot.
-	gate.Configure(0.02)
-	started = time.Now()
-	if err := gate.Wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed < 20*time.Millisecond {
-		t.Fatalf("shared budget was reset after configure: %s", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gate := new(SelfHostedRateGate)
+		gate.Configure(0.04)
+		started := time.Now()
+		if err := gate.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("first request was delayed: %s", elapsed)
+		}
+		// Runtime changes update the delay but must not reset the already reserved
+		// next request slot.
+		gate.Configure(0.02)
+		started = time.Now()
+		if err := gate.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != 20*time.Millisecond {
+			t.Fatalf("wait after configure = %s, want 20ms", elapsed)
+		}
 
-	gate.Configure(0)
-	started = time.Now()
-	if err := gate.Wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed > 20*time.Millisecond {
-		t.Fatalf("zero delay blocked: %s", elapsed)
-	}
+		gate.Configure(0)
+		started = time.Now()
+		if err := gate.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("zero delay blocked: %s", elapsed)
+		}
+	})
 }
 
 func TestSharedSelfHostedRateGateWaitIsCancelable(t *testing.T) {

@@ -157,6 +157,24 @@ func TestThumbnailRejectsInvalidPixelsAfterValidPNGEnvelope(t *testing.T) {
 	end := idat + 8 + int(binary.BigEndian.Uint32(data[idat:]))
 	data[idat+8] = 0xff
 	binary.BigEndian.PutUint32(data[end:], crc32.ChecksumIEEE(data[idat+4:end]))
+	requireUnusablePNG(t, data)
+
+	// A complete first strip is insufficient. Declare one more row than
+	// the valid compressed stream supplies, retaining a correct IHDR CRC.
+	short, err := encodePNG(image.NewNRGBA(image.Rect(0, 0, 2, 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint32(short[20:24], 65)
+	binary.BigEndian.PutUint32(short[29:33], crc32.ChecksumIEEE(short[12:29]))
+	requireUnusablePNG(t, short)
+}
+
+func requireUnusablePNG(t *testing.T, data []byte) {
+	t.Helper()
+	if _, err := png.Decode(bytes.NewReader(data)); err == nil {
+		t.Fatal("fixture unexpectedly decoded")
+	}
 	if err := ValidateEncoding(data, "png"); err != nil {
 		t.Fatalf("fixture should pass the envelope check: %v", err)
 	}

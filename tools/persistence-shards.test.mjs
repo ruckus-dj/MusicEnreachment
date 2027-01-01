@@ -29,6 +29,7 @@ test("persistence tests are split into stable, balanced, disjoint shards", () =>
 	assert.equal(new Set(shards.flat()).size, input.length);
 
 	const pkg = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
+	const jobs = "github.com/ruckus/MusicEnreachment/backend/internal/jobs";
 	for (const platform of ["win32", "darwin"]) {
 		const flags = [
 			"test",
@@ -42,21 +43,27 @@ test("persistence tests are split into stable, balanced, disjoint shards", () =>
 		];
 		const expected = [
 			["list", "-tags=integration", "./..."],
-			[...flags, "other", "integrationOnly"],
+			...(platform === "darwin"
+				? [
+						["test", "-tags=integration", "-count=1", "-p", "8", "-parallel", "2", "-timeout=10m", jobs],
+						[...flags, "other", "integrationOnly"],
+					]
+				: [[...flags, "other", jobs, "integrationOnly"]]),
 			[...flags, "-list=.", pkg],
 			...shards.map((names) => [...flags, "-run", testRunPattern(names), pkg]),
 		];
-		for (const failedCall of [-1, 1, 3, 4]) {
+		const suites = expected.flatMap((args, index) =>
+			args[0] === "test" && !args.includes("-list=.") ? [index] : [],
+		);
+		for (const failedCall of [-1, ...suites]) {
 			const calls = [];
 			const status = main((command, args, options) => {
 				assert.equal(command, "go");
 				assert.equal(options.env ?? process.env, process.env);
 				const index = calls.push(args) - 1;
-				const stdout = [
-					`other\r\n${pkg}\r\nintegrationOnly\r\n`,
-					null,
-					input.join("\r\n"),
-				][index];
+				const stdout = index === 0
+					? `other\r\n${pkg}\r\n${jobs}\r\nintegrationOnly\r\n`
+					: args.includes("-list=.") ? input.join("\r\n") : null;
 				return { status: index === failedCall ? 7 : 0, stdout };
 			}, platform);
 			assert.deepEqual(calls, expected);
