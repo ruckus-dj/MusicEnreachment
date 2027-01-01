@@ -23,7 +23,7 @@ import {
   setupHttpError,
   setupMessage,
 } from "../../ui/features/setup/setupMessages";
-import { acoustIDModel } from "../acoustID";
+import { type AcoustIDReadback, acoustIDModel } from "../acoustID";
 
 export interface SetupMetadataAction {
   continue: () => Promise<boolean>;
@@ -47,6 +47,7 @@ export interface SetupMusicBrainzFailure {
 type Props = {
   state: SetupStateBody;
   refresh: () => Promise<SetupStateBody>;
+  onAcoustIDUnread: (patch: AcoustIDReadback) => void;
   initialDraft?: SetupMetadataDraft;
   onDraftChange?: (draft: SetupMetadataDraft) => void;
   verificationFailure: SetupMusicBrainzFailure | null;
@@ -59,6 +60,7 @@ type Props = {
 export function useSetupMetadataModel({
   state,
   refresh,
+  onAcoustIDUnread,
   initialDraft,
   onDraftChange,
   verificationFailure,
@@ -343,7 +345,12 @@ export function useSetupMetadataModel({
     },
     acoustID:
       state.platform.supported && !state.platform.diagnostic
-        ? acoustIDModel(state.settings, setKeyPending, refresh)
+        ? acoustIDModel(
+            state.settings,
+            setKeyPending,
+            refresh,
+            onAcoustIDUnread,
+          )
         : undefined,
     error: error
       ? { text: setupFeedbackText(error, locale), focusKey: error }

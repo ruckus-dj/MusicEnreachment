@@ -4061,6 +4061,15 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                       setBusy(busy);
                     },
                     refreshState,
+                    (patch) =>
+                      setState((current) =>
+                        current
+                          ? {
+                              ...current,
+                              settings: { ...current.settings, ...patch },
+                            }
+                          : current,
+                      ),
                   ),
                   musicBrainz: {
                     mode: musicBrainz.value?.mode ?? "public",

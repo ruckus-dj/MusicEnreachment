@@ -9,10 +9,20 @@ import type {
   AcoustIDResult,
 } from "../ui/features/AcoustIDKeys";
 
+export type AcoustIDReadback = Partial<
+  Pick<
+    SetupStateBody["settings"],
+    | "has_acoustid_application_key"
+    | "has_acoustid_user_key"
+    | "acoustid_keys_verified"
+  >
+>;
+
 export function acoustIDModel(
   settings: SetupStateBody["settings"],
   setBusy: (busy: boolean) => void,
   refresh: () => Promise<unknown>,
+  onUnread: (patch: AcoustIDReadback) => void,
 ): AcoustIDModel {
   return {
     hasApplication: settings.has_acoustid_application_key,
@@ -28,7 +38,9 @@ export function acoustIDModel(
               ? await deleteAcoustidUserKey()
               : await setAcoustidKeys(change);
         if (status === 409) {
-          await refresh().catch(() => {});
+          await refresh().catch(() =>
+            onUnread({ acoustid_keys_verified: false }),
+          );
           return "conflict";
         }
         if (status === 422) return "rejected";
@@ -37,6 +49,25 @@ export function acoustIDModel(
         try {
           await refresh();
         } catch {
+          // A 204 confirms the mutation even if readback failed. Only apply
+          // facts proved by that response. Never keep draft keys in the host.
+          if (change === "application") {
+            onUnread({
+              has_acoustid_application_key: false,
+              acoustid_keys_verified: false,
+            });
+          } else if (change === "user") {
+            onUnread({
+              has_acoustid_user_key: false,
+              acoustid_keys_verified: false,
+            });
+          } else {
+            onUnread({
+              has_acoustid_application_key: true,
+              has_acoustid_user_key: true,
+              acoustid_keys_verified: true,
+            });
+          }
           return "refreshFailed";
         }
         return typeof change === "string" ? "deleted" : "saved";

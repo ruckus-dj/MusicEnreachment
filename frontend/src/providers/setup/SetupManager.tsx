@@ -239,6 +239,7 @@ export function useProductionSetupModel({
   stateRef.current = state;
   const refreshSequence = useRef(0);
   const appliedRefresh = useRef(0);
+  const acoustIDReadFence = useRef(0);
   const providerFailed =
     verificationFailure?.mode === setupMode(state.settings.musicbrainz_mode) &&
     verificationFailure.baseURL === state.settings.musicbrainz_base_url;
@@ -365,6 +366,17 @@ export function useProductionSetupModel({
         stateRef.current.completed && !response.data.completed
           ? { ...response.data, completed: true }
           : response.data;
+      // An older read can still carry a newer genre catalog. Protect only
+      // the credential flags acknowledged since that read was started.
+      if (sequence <= acoustIDReadFence.current) {
+        const saved = stateRef.current.settings;
+        current.settings = {
+          ...current.settings,
+          has_acoustid_application_key: saved.has_acoustid_application_key,
+          has_acoustid_user_key: saved.has_acoustid_user_key,
+          acoustid_keys_verified: saved.acoustid_keys_verified ?? false,
+        };
+      }
       if (shouldApply()) {
         appliedRefresh.current = sequence;
         stateRef.current = current;
@@ -671,6 +683,16 @@ export function useProductionSetupModel({
           return useSetupMetadataModel({
             state,
             refresh,
+            onAcoustIDUnread(patch) {
+              // An earlier GET must not restore a deleted key.
+              acoustIDReadFence.current = refreshSequence.current;
+              const current = stateRef.current;
+              stateRef.current = {
+                ...current,
+                settings: { ...current.settings, ...patch },
+              };
+              setState(stateRef.current);
+            },
             initialDraft: metadataDraft,
             onDraftChange: rememberMetadataDraft,
             verificationFailure,

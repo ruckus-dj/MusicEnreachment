@@ -460,6 +460,32 @@ describe("SettingsScreen", () => {
       expect(user).toHaveValue("");
       expect(refresh).toHaveBeenCalledTimes(1);
     });
+    const verified = "Ключи AcoustID проверены.";
+    const editAndClear = () => {
+      fireEvent.change(key, { target: { value: "temporary" } });
+      fireEvent.change(key, { target: { value: "" } });
+    };
+    editAndClear();
+    expect(screen.getByText(verified)).toBeInTheDocument();
+    expect(user.getAttribute("placeholder")).toMatch(/^•+$/);
+
+    const remove = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    server.use(http.delete("/api/settings/acoustid/application-key", remove));
+    fireEvent.change(key, { target: { value: "unsaved replacement" } });
+    const deleteLabel = "Удалить ключ приложения AcoustID";
+    fireEvent.click(screen.getByRole("button", { name: deleteLabel }));
+    await screen.findByText(
+      "Изменение принято. Обновите страницу для проверки.",
+    );
+    expect(remove).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(key).toHaveValue("");
+    editAndClear();
+    expect(screen.queryByText(verified)).toBeNull();
+    expect(screen.queryByRole("button", { name: deleteLabel })).toBeNull();
+    expect(key).not.toHaveAttribute("placeholder");
+    expect(user.getAttribute("placeholder")).toMatch(/^•+$/);
+    expect(save).toBeDisabled();
   });
 
   it("does not duplicate tool or source operations in Settings", async () => {

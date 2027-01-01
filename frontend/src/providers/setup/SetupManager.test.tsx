@@ -1247,13 +1247,39 @@ describe("SetupManager", () => {
     expect(checked).toHaveBeenLastCalledWith({ user_key: personal });
     expect(user()).toHaveValue("");
     expect(user()).not.toHaveAttribute("aria-invalid");
+    status = 409;
+    server.use(
+      http.get("/api/setup", () => new HttpResponse(null, { status: 500 }), {
+        once: true,
+      }),
+    );
+    fireEvent.change(user(), { target: { value: "conflicting replacement" } });
+    await click("Сохранить ключи AcoustID");
+    await waitFor(() =>
+      expect(user()).toHaveAccessibleDescription(/Настройки изменились/),
+    );
+    expect(user()).toHaveValue("conflicting replacement");
+    fireEvent.change(user(), { target: { value: "" } });
+    expect(screen.queryByText(verified)).toBeNull();
     first.unmount();
 
     renderSetup(current);
     expect(user().getAttribute("placeholder")).toMatch(/^•+$/);
     expect(screen.getByText(verified)).toBeInTheDocument();
+    server.use(
+      http.get("/api/setup", () => new HttpResponse(null, { status: 500 }), {
+        once: true,
+      }),
+    );
+    fireEvent.change(user(), { target: { value: "unsaved user" } });
     await click("Удалить личный ключ AcoustID");
-    await waitFor(() => expect(user()).not.toHaveAttribute("placeholder"));
+    await screen.findByText(
+      "Изменение принято. Обновите страницу для проверки.",
+    );
+    expect(user()).toHaveValue("");
+    fireEvent.change(user(), { target: { value: "new draft" } });
+    fireEvent.change(user(), { target: { value: "" } });
+    expect(user()).not.toHaveAttribute("placeholder");
     expect(client().getAttribute("placeholder")).toMatch(/^•+$/);
     expect(screen.queryByText(verified)).toBeNull();
     await click("Удалить ключ приложения AcoustID");
