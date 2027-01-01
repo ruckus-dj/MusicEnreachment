@@ -353,7 +353,9 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 					return input, err
 				}
 				if blocked {
-					return input, CurrentFallbackProviderFailure{Recording: true}
+					// Keep direct lookups blocked. Only a journal replay for a
+					// release in this stage can recover the outstanding probe.
+					return input, CurrentFallbackProviderFailure{Recording: true, ProbeReleases: stage.Witness.RankedReleaseIDs}
 				}
 				// Periodic wakes must not browse again while D owns the remainder.
 				gap.Layouts = stage.Projection.Releases

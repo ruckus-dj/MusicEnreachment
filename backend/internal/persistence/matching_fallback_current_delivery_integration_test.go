@@ -11,13 +11,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -244,7 +247,8 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
 	for _, scenario := range []string{"complete", "post-score sibling", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
-		"two cache settlements before run CAS", "last recording", "incomplete search", "manual decision",
+		"two cache settlements before run CAS", "browse complete", "browse partial", "browse probe replay",
+		"last recording", "incomplete search", "manual decision",
 		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
 		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
 	}
@@ -319,7 +323,11 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		}
 	}
 	settlementRace := scenario == "two cache settlements before run CAS"
-	fullPlan := scenario == "complete" || postScore
+	browse := strings.HasPrefix(scenario, "browse ")
+	if scenario == "browse probe replay" {
+		recordingID = "00000000-0000-4000-8000-000000000001"
+	}
+	fullPlan := scenario == "complete" || postScore || browse
 	if !settlementRace && !fullPlan && scenario != "startup superseded" {
 		ackFallbackGeneration(t, f)
 	}
@@ -349,8 +357,12 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"number":"1","title":"Fallback Track",
 		"recording":{"id":%q,"title":"Fallback Track"}}]}]}`, releaseID, trackID, recordingID))
 	var secondID string
-	if settlementRace {
+	if settlementRace || browse {
 		secondID = uuid.NewString()
+		if scenario == "browse probe replay" {
+			// The one-shot probe selects the first missing MBID in sorted order.
+			secondID = "ffffffff-ffff-4fff-bfff-ffffffffffff"
+		}
 		release = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fixture Album","artist-credit":[],"media":[{"position":1,
 			"track-count":2,"track-offset":0,"tracks":[
 			{"id":%q,"position":1,"number":"1","title":"Fallback Track","recording":{"id":%q,"title":"Fallback Track"}},
@@ -698,6 +710,163 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	saveCard(releaseKey, release, graph, &hydrationFence)
 	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
 		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
+	}
+	if browse {
+		// Exercise the persisted queue handoff and the real browse journal.
+		// Only the HTTP transport and River scheduling are controlled here.
+		probe := scenario == "browse probe replay"
+		partial := scenario == "browse partial"
+		title := "Second"
+		if partial {
+			title = "" // Invalid item, but the first recording is still usable.
+		}
+		calls, probes := 0, 0
+		fetch := fallbackFetch(f, client, func(req *http.Request) (*http.Response, error) {
+			if probe && req.URL.Path == "/ws/2/recording/"+recordingID {
+				probes++
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(card)))}, nil
+			}
+			calls++
+			want := url.Values{
+				"release": {releaseID}, "limit": {"100"}, "offset": {"0"},
+				"inc": {"artist-credits isrcs genres work-level-rels work-rels artist-rels"},
+			}
+			if req.Method != http.MethodGet || req.URL.Path != "/ws/2/recording" || req.URL.Query().Encode() != want.Encode() {
+				return nil, errors.New("unexpected fallback recording request")
+			}
+			if probe {
+				return nil, syscall.ECONNRESET
+			}
+			body := fmt.Sprintf(`{"recording-count":2,"recording-offset":0,"recordings":[
+				{"id":%q,"title":"Fallback Track","length":null,"artist-credit":[],"genres":[],"isrcs":[],"relations":[]},
+				{"id":%q,"title":%q,"length":null,"artist-credit":[],"genres":[],"isrcs":[],"relations":[]}]}`, recordingID, secondID, title)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		worker := jobs.NewMatchingEvaluationWorker(f.repository, &service.MatchingEvaluationService{}, operations).
+			WithAcquisition(service.NewMatchingAcquisitionService(f.repository, fetch, client))
+		deliver := func(jobID int64, queue string, budget time.Duration) error {
+			t.Helper()
+			if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp() WHERE id=?`, jobID); err != nil {
+				t.Fatal(err)
+			}
+			row, err := client.JobGet(ctx, jobID)
+			if err != nil || row.Queue != queue || row.Kind != "matching_evaluation_v1" {
+				t.Fatalf("expected %s wake, got %+v: %v", queue, row, err)
+			}
+			job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: row, Args: service.MatchingEvaluationOperationArgs{OperationID: f.runID}}
+			if got := worker.Timeout(job); got != budget {
+				t.Fatalf("wake budget %v, want %v", got, budget)
+			}
+			delivery, err := jobs.WithMusicBrainzDelivery(ctx, f.db, client, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return worker.Work(delivery, job)
+		}
+		before, err := f.repository.GetOperation(ctx, f.runID)
+		if err != nil || before.StartedAt == nil || before.RiverJobID == nil {
+			t.Fatalf("missing active fallback: %v", err)
+		}
+		if err := deliver(*before.RiverJobID, persistence.MatchingLocalQueue, 3*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		countScorers(0)
+		saveSecond := func(delivery *persistence.ProviderDeliveryFence) {
+			t.Helper()
+			second := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Second","artist-credit":[],"releases":[]}`, secondID))
+			secondGraph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: second}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			saveCard("recording-lookup:"+secondID, second, secondGraph, delivery)
+		}
+		checkDirect := func(want int) {
+			var direct int
+			t.Helper()
+			if err := f.db.NewRaw(`SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=? AND starts_with(cache_key,'recording-lookup:')`,
+				f.runID).Scan(ctx, &direct); err != nil || direct != want {
+				t.Fatalf("direct recording lookups %d, want %d: %v", direct, want, err)
+			}
+		}
+		checkDirect(0)
+		jobID := currentFallbackRunningJob(t, f)
+		work := func() error { return deliver(jobID, persistence.MusicBrainzFetchQueue, 30*time.Minute) }
+		if probe {
+			for send := 1; send <= 3; send++ {
+				if err := work(); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || calls != send || probes != 0 {
+					t.Fatalf("browse send %d: calls=%d probes=%d err=%v", send, calls, probes, err)
+				}
+				if send < 3 {
+					jobID = dueFallbackRetry(t, f, jobID, send)
+				} else if err := f.db.NewRaw(`SELECT j.id FROM river_job old JOIN river_job j ON j.id=(old.metadata->>'mb_successor')::bigint
+					JOIN provider_musicbrainz_delivery d ON d.job_id=j.id AND d.state='pending' AND d.attempts=0 AND d.reason='continuation'
+					WHERE old.id=? AND old.state='completed' AND j.scheduled_at<=clock_timestamp() AND d.scheduled_at<=clock_timestamp()`,
+					jobID).Scan(ctx, &jobID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.db.ExecContext(ctx, `ALTER TABLE matching_delivery ADD CONSTRAINT reject_probe CHECK (NOT recording_probe_accepted) NOT VALID`); err != nil {
+				t.Fatal(err)
+			}
+			rejectAcceptance := func() {
+				t.Helper()
+				var failure *pgconn.PgError
+				if err := work(); !errors.As(err, &failure) || failure.Code != "23514" || failure.ConstraintName != "reject_probe" || probes != 1 || calls != 3 {
+					t.Fatalf("expected rollback of probe acceptance: probes=%d calls=%d err=%v", probes, calls, err)
+				}
+			}
+			rejectAcceptance()
+			// A separate writer fills the other card. With just one gap the
+			// economic plan is empty, but the original probe still needs replay.
+			saveSecond(nil)
+			rejectAcceptance()
+			checkDirect(0)
+			if _, err := f.db.ExecContext(ctx, `ALTER TABLE matching_delivery DROP CONSTRAINT reject_probe`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := work(); err != nil {
+			t.Fatal(err)
+		}
+		if probe {
+			var accepted bool
+			if err := f.db.NewRaw(`SELECT recording_probe_accepted AND recording_probe_mbid=? AND consumed_at IS NOT NULL
+				FROM matching_delivery WHERE run_id=? AND river_job_id=?`, recordingID, f.runID, jobID).Scan(ctx, &accepted); err != nil || !accepted || probes != 1 || calls != 3 {
+				t.Fatalf("probe replay accepted=%t probes=%d browse=%d err=%v", accepted, probes, calls, err)
+			}
+		}
+		if partial {
+			checkDirect(1)
+			child, fence := claimLookup("recording-lookup:" + secondID)
+			saveSecond(&fence)
+			if err := operations.SucceedForProviderDelivery(ctx, child, fence.ExecutionEpoch, "provider_response_saved"); err != nil {
+				t.Fatal(err)
+			}
+			var extra int64
+			if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d JOIN operation o ON o.id=d.run_id
+				WHERE d.run_id=? AND d.consumed_at IS NULL AND d.river_job_id<>o.river_job_id`, f.runID).Scan(ctx, &extra); err != nil {
+				t.Fatal(err)
+			}
+			if err := deliver(extra, persistence.MatchingLocalQueue, 3*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			checkDirect(0)
+		}
+		var advanced bool
+		if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM operation o JOIN matching_delivery d ON d.run_id=o.id AND d.river_job_id=o.river_job_id
+			JOIN river_job j ON j.id=d.river_job_id WHERE o.id=? AND o.started_at=? AND o.attempt=? AND d.consumed_at IS NULL
+			AND o.state='queued' AND o.stage='waiting_provider' AND j.state IN ('available','scheduled')
+			AND j.queue=? AND j.kind='matching_evaluation_v1' AND EXISTS (SELECT 1 FROM matching_fallback_request_registration
+				WHERE run_id=o.id AND role='search' AND stage_index=1))`, f.runID, *before.StartedAt, before.Attempt, persistence.MatchingLocalQueue).
+			Scan(ctx, &advanced); err != nil || !advanced || (!probe && calls != 1) {
+			t.Fatalf("fallback advanced=%t browse calls=%d: %v", advanced, calls, err)
+		}
+		if receipt, err := f.repository.GetMatchingFallbackSearchReceipt(ctx, f.runID, search.ID); err != nil || receipt == nil || receipt.StageIndex != 0 {
+			t.Fatalf("lost initial search receipt: %v", err)
+		}
+		countScorers(0)
+		return
 	}
 	if postScore {
 		saveCard(recordingKey, card, recordingGraph, nil)

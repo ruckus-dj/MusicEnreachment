@@ -22,6 +22,7 @@ type CurrentFallbackProviderFailure struct {
 	RequestID          uuid.UUID
 	Recording          bool
 	RetryWindowExpired bool
+	ProbeReleases      []string
 }
 
 func (failure CurrentFallbackProviderFailure) Error() string {

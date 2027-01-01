@@ -117,26 +117,39 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	timing.enter(ctx, "read")
 	observed, err := repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	var missing persistence.CurrentFallbackInputMissing
+	var blocked persistence.CurrentFallbackProviderFailure
 	// The final cursor revisits earlier stages. A complete browse can expose
 	// another stage; a partial one leaves the same stage for direct lookups.
 	lastBrowse := -1
-	for errors.As(err, &missing) && observed.Revision == delivery.Revision && missing.StageIndex > lastBrowse {
+	replayed := false
+	for observed.Revision == delivery.Revision {
+		var releases, needed []string
+		if errors.As(err, &missing) && missing.StageIndex > lastBrowse {
+			releases = mbcatalog.RecordingBrowseReleases(missing.Layouts, missing.Unqueued)
+			if delivery.Claim.RecordingDeadline.IsZero() {
+				missing.Browse = len(releases) != 0
+				break
+			}
+			if len(missing.Unqueued) == 0 || len(releases) == 0 && lastBrowse >= 0 {
+				break
+			}
+			lastBrowse, needed = missing.StageIndex, missing.Unqueued
+		} else if !replayed && !delivery.Claim.RecordingDeadline.IsZero() && musicbrainz.HasDelivery(ctx) &&
+			errors.As(err, &blocked) && len(blocked.ProbeReleases) != 0 {
+			// A crash can separate journal completion from card acceptance.
+			// Pass no new targets: only replay of the saved probe is possible,
+			// even when just one card is missing. Rebuild readiness after it.
+			replayed, releases = true, blocked.ProbeReleases
+		} else {
+			break
+		}
 		if !time.Now().Before(delivery.Deadline) {
 			return finish()
 		}
-		releases := mbcatalog.RecordingBrowseReleases(missing.Layouts, missing.Unqueued)
-		if delivery.Claim.RecordingDeadline.IsZero() {
-			missing.Browse = len(releases) != 0
-			break
-		}
-		if len(missing.Unqueued) == 0 || len(releases) == 0 && lastBrowse >= 0 {
-			break
-		}
-		lastBrowse = missing.StageIndex
 		source := observed.Target.Projection.Source
 		scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
 		timing.enter(ctx, "browse")
-		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, missing.Unqueued)
+		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, needed)
 		if err != nil {
 			if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
 				return true, false, stop
@@ -163,7 +176,9 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	case err == nil:
 		timing.enter(ctx, "dispatch")
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
-	case errors.As(err, &missing) && missing.Browse:
+	case missing.Browse:
+		// The local wake set Browse on its copy and broke out of the loop.
+		// Extracting the original error again would erase that decision.
 		timing.enter(ctx, "dispatch")
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, nil)
 	case errors.As(err, &missing):
