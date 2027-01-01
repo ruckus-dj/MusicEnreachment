@@ -77,8 +77,23 @@ func (d *musicBrainzDelivery) transaction(ctx context.Context, admission bool, a
 
 func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.DeliveryRequest) (*musicbrainz.DeliveryOutcome, error) {
 	var result *musicbrainz.DeliveryOutcome
+	var spent bool
 	t := deliveryTickets(ctx)
 	err := d.transaction(ctx, false, func(tx bun.Tx) error {
+		// Check the physical job, not just its shared obligation. Pending
+		// checkpoints belong to successors that have not yet sent anything.
+		checkDispatch := func() error {
+			var uncertain bool
+			if err := tx.NewRaw(`SELECT count(*)>0,COALESCE(bool_or(state='reserved'),false)
+				FROM provider_musicbrainz_delivery WHERE obligation=? AND job_id=? AND state<>'pending'`,
+				d.owner.scope, d.job.ID).Scan(ctx, &spent, &uncertain); err != nil {
+				return err
+			}
+			if uncertain {
+				return ErrMusicBrainzDeliveryJournal
+			}
+			return nil
+		}
 		var out musicbrainz.DeliveryOutcome
 		var state string
 		var due bool
@@ -93,7 +108,7 @@ func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.Delive
 			if d.owner.replayOnly {
 				return ErrMusicBrainzDeliveryJournal
 			}
-			return nil
+			return checkDispatch()
 		}
 		if err != nil {
 			return err
@@ -109,6 +124,7 @@ func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.Delive
 			if !due || out.Attempt >= req.MaxAttempts {
 				return ErrMusicBrainzDeliveryJournal
 			}
+			return checkDispatch()
 		default:
 			// A crash after reservation is not proof of a transport failure.
 			return ErrMusicBrainzDeliveryJournal
@@ -124,6 +140,9 @@ func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.Delive
 			return nil, musicbrainz.ErrTemporarilyUnavailable
 		}
 		t.obligation, t.fingerprint = d.owner.scope, req.Fingerprint
+	}
+	if spent {
+		return nil, musicbrainz.ErrDispatchUsed
 	}
 	if fp, _ := ctx.Value(publishedReleaseKey{}).(*string); fp != nil && req.Kind == "release_lookup" {
 		*fp = req.Fingerprint
@@ -177,15 +196,19 @@ func (d *musicBrainzDelivery) ReserveAttempt(ctx context.Context, req musicbrain
 		if err != nil {
 			return err
 		}
+		// Replay precedes rate admission. Recheck under the River row lock
+		// in case a competing execution spent this job in the meantime.
 		err = tx.NewRaw(`INSERT INTO provider_musicbrainz_delivery AS j
 			(obligation,fingerprint,job_id,river_attempt,attempted_at,attempts,state,reason,authority)
-			VALUES (?,?,?,?,?,?,'reserved','reserved',?::jsonb)
+			SELECT ?,?,?,?,?,?,'reserved','reserved',?::jsonb
+			WHERE NOT EXISTS (SELECT 1 FROM provider_musicbrainz_delivery
+				WHERE obligation=? AND job_id=? AND state<>'pending')
 			ON CONFLICT (obligation,fingerprint) DO UPDATE SET
 				job_id=excluded.job_id,river_attempt=excluded.river_attempt,attempted_at=excluded.attempted_at,
 				authority=excluded.authority,attempts=j.attempts+1,state='reserved',reason='reserved',scheduled_at=NULL,retry_after=NULL,unavailable=false
 			WHERE j.state='pending' AND j.attempts<? AND j.scheduled_at<=clock_timestamp()
 			RETURNING attempts`, d.owner.scope, req.Fingerprint, d.job.ID, d.job.Attempt, d.job.AttemptedAt,
-			initial, authority, req.MaxAttempts).Scan(ctx, &attempt)
+			initial, authority, d.owner.scope, d.job.ID, req.MaxAttempts).Scan(ctx, &attempt)
 		if err != nil {
 			return err
 		}
@@ -266,7 +289,11 @@ func (d *musicBrainzDelivery) finish(ctx context.Context, req musicbrainz.Delive
 		defer cancel()
 	}
 	var next int64
-	err := d.transaction(ctx, false, func(tx bun.Tx) error {
+	// An unsent request can move to a successor before ReserveAttempt.
+	// Apply the same Published admission fence here, including the exact
+	// handled release miss. Never gate recording an already sent outcome.
+	unsent := at != nil && out.Attempt == 0
+	err := d.transaction(ctx, unsent, func(tx bun.Tx) error {
 		if at != nil {
 			id, err := d.handoff(ctx, tx, *at)
 			if err != nil {

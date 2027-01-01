@@ -155,6 +155,12 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 				return true, false, stop
 			}
 			if musicbrainz.TerminalRequestFailure(err) {
+				code, status, safe := musicbrainz.FailureDiagnostic(err)
+				if code != "" && safe != "" {
+					facts := deliverydiagnostic.Facts{Reason: code, HTTPStatus: status, Role: deliverydiagnostic.RoleProviderResponse}
+					changed, err = repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim, safe, facts)
+					return true, changed, err
+				}
 				err = persistence.CurrentFallbackProviderFailure{Recording: true}
 			} else if errors.Is(err, ErrMatchingAcquisitionRecordingCardsUnavailable) {
 				err = persistence.CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: true}

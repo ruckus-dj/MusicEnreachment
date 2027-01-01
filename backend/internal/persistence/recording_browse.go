@@ -278,3 +278,72 @@ func (probe RecordingProbe) accept(ctx context.Context, tx bun.Tx, ticket Provid
 	return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "accept matching recording probe",
 		`UPDATE matching_delivery SET recording_probe_accepted=true WHERE id=? AND recording_probe_mbid=?`, probe.registration, mbid)
 }
+
+// AcceptSupersededRecordingProbe settles only the journaled lookup. Its stale
+// ticket cannot write a card. Require a newer authoritative observation of
+// the same recording under the original release and delivery fences.
+func (repository *ProviderCacheRepository) AcceptSupersededRecordingProbe(ctx context.Context, probe RecordingProbe) error {
+	t := deliveryTickets(ctx)
+	if t == nil || !t.replay || t.probeReleases == nil || probe.manual || probe.MBID == "" || probe.Accepted {
+		return ErrMatchingCanonicalDependenciesStale
+	}
+	scope := probe.scope
+	key := "recording-lookup:" + probe.MBID
+	order := t.Orders[refreshCounterKey(scope.ProviderSourceID, scope.ConfigurationIdentity, key)]
+	if order[0] <= 0 || order[1] <= 0 {
+		return ErrMatchingCanonicalDependenciesStale
+	}
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		source, err := readCurrentArtistSource(ctx, tx, true)
+		if err != nil {
+			return err
+		}
+		if source.ID != scope.ProviderSourceID || source.ConfigurationIdentity != scope.ConfigurationIdentity {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
+			return err
+		}
+		ticket := ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: source.ConfigurationIdentity, CacheKey: key}
+		var evidence []byte
+		err = tx.NewRaw(`SELECT e.field_evidence FROM provider_source_entity e
+			JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=e.provider_id
+			JOIN musicbrainz_evidence_revision r ON r.provider_source_id=e.provider_source_id
+				AND r.entity_kind=e.entity_kind AND r.provider_key=e.provider_key
+			WHERE e.provider_source_id=? AND e.entity_kind='recording' AND e.provider_key=? AND c.cache_key=?
+			AND c.generation>? AND c.fetch_order>?
+			FOR SHARE OF c,e,r`, source.ID, probe.MBID, key, order[0], order[1]).Scan(ctx, &evidence)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		if err != nil {
+			return err
+		}
+		// Read again after the locks. Issue writers advance this recording's
+		// evidence revision even for a redirect from another MBID.
+		var disputed bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue
+			WHERE provider_source_id=? AND configuration_identity=? AND entity_kind='recording'
+			AND (mbid=?::uuid OR replacement_mbid=?::uuid))`, source.ID, source.ConfigurationIdentity,
+			probe.MBID, probe.MBID).Scan(ctx, &disputed); err != nil {
+			return err
+		}
+		if disputed {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		fields, _ := matchingRawObject(evidence)
+		marker, _ := matchingRawObject(fields[storedRecordingSource(evidence)])
+		var newer int64
+		if json.Unmarshal(marker["fetch_order"], &newer) != nil || newer <= order[1] {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		valid, err := reusableRecordingProof(ctx, tx, ticket, probe.MBID, true)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		return probe.accept(ctx, tx, ticket, probe.MBID)
+	})
+}

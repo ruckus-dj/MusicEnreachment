@@ -15,6 +15,9 @@ import (
 )
 
 var (
+	// ErrDispatchUsed means this River job already sent a different request.
+	// Only a successor can send the next page, even after a lost ACK.
+	ErrDispatchUsed      = errors.New("musicbrainz dispatch already used")
 	ErrDeliveryDeferred  = errors.New("musicbrainz delivery deferred")
 	ErrDeliveryDeadline  = errors.New("musicbrainz delivery deadline reached")
 	ErrAttemptsExhausted = errors.New("musicbrainz request attempt limit reached")
@@ -177,7 +180,9 @@ func (p *Provider) prepareDelivery(ctx context.Context, state *deliveryState, c 
 		MaxAttempts: limit, Deadline: deadline,
 	}
 	saved, err := state.executor.Replay(ctx, d.request)
-	if err != nil {
+	if errors.Is(err, ErrDispatchUsed) {
+		state.claimed = true
+	} else if err != nil {
 		return 0, true, err
 	}
 	if saved != nil {
@@ -215,6 +220,13 @@ func (p *Provider) prepareDelivery(ctx context.Context, state *deliveryState, c 
 		return 0, true, d.cooldown(ctx, limits.notBefore)
 	}
 	if state.claimed {
+		// A continuation bypasses the transport's pre-wire priority check.
+		// Yield before transferring ownership so Published retains its journal.
+		if background, _ := ctx.Value(backgroundCheckKey{}).(func(context.Context) error); background != nil {
+			if err := background(ctx); err != nil {
+				return 0, true, err
+			}
+		}
 		return 0, true, d.schedule(ctx, DeliveryOutcome{Reason: "continuation"}, now)
 	}
 	return 0, false, nil

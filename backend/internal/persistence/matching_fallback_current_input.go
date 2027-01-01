@@ -254,6 +254,41 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 	if input.Exhausted {
 		firstStage = 0 // Recalculate earlier stages with their effective inputs.
 	}
+	// Another writer may already have filled every gap. Settle the one-shot
+	// probe before changing the phase revision that owns its journal.
+	if route.Phase == MatchingAcquisitionCurrentFallbackWait {
+		var blocked bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_delivery d
+			JOIN operation op ON op.id=d.run_id AND op.attempt=d.operation_attempt
+			WHERE d.run_id=? AND d.recording_probe_mbid IS NOT NULL AND NOT d.recording_probe_accepted)`,
+			runID).Scan(ctx, &blocked); err != nil {
+			return input, err
+		}
+		if blocked {
+			facts, err := readFallbackStageFacts(ctx, tx, runID, lastStage)
+			if err != nil {
+				return input, err
+			}
+			var releases []string
+			for i := firstStage; i <= lastStage; i++ {
+				raw, ok := facts[i]
+				if !ok {
+					// The last search can still be pending while the final
+					// cursor revisits a gap in an earlier accepted stage.
+					continue
+				}
+				fact, err := decodeMatchingFallbackStageFact(raw)
+				if err != nil {
+					return input, err
+				}
+				if fact.Stage != plan.Stages[i] {
+					return input, ErrCurrentFallbackScopeChanged
+				}
+				releases = append(releases, fact.Result.ReleaseIDs...)
+			}
+			return input, CurrentFallbackProviderFailure{Recording: true, ProbeReleases: releases}
+		}
+	}
 	// A commit reread must build from its own evidence, even in the same transaction.
 	var pass *fallbackMaterializationPass
 	var facts map[int]string
@@ -343,20 +378,6 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 			gap := CurrentFallbackInputMissing{StageIndex: i, Recordings: missing, factSHA256: stage.Witness.StageFactSHA256,
 				rankSHA256: stage.Witness.RankInputsSHA256, required: required}
 			if route.Phase == MatchingAcquisitionCurrentFallbackWait {
-				// Recovery can resume on the local queue with only one missing
-				// card. It must not bypass an unconfirmed probe by admitting D.
-				var blocked bool
-				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_delivery d
-					JOIN operation op ON op.id=d.run_id AND op.attempt=d.operation_attempt
-					WHERE d.run_id=? AND d.recording_probe_mbid IS NOT NULL AND NOT d.recording_probe_accepted)`,
-					runID).Scan(ctx, &blocked); err != nil {
-					return input, err
-				}
-				if blocked {
-					// Keep direct lookups blocked. Only a journal replay for a
-					// release in this stage can recover the outstanding probe.
-					return input, CurrentFallbackProviderFailure{Recording: true, ProbeReleases: stage.Witness.RankedReleaseIDs}
-				}
 				// Periodic wakes must not browse again while D owns the remainder.
 				gap.Layouts = stage.Projection.Releases
 				if err := tx.NewRaw(`SELECT id FROM unnest(?::text[]) AS targets(id)

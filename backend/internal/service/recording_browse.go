@@ -259,17 +259,20 @@ func (service *ProviderFetchService) probeRecording(ctx context.Context, scope p
 	if err != nil {
 		return err
 	}
-	if recovering {
-		// Replay restored the original counters. BeginRefresh only verifies
-		// them here, so a newer independent lookup cannot be displaced.
-		ticket, err = service.cache.BeginRefresh(ctx, scope.ProviderSourceID, mbcatalog.LookupKey("recording", id), scope.ConfigurationIdentity)
-		if err != nil {
-			return err
-		}
-	}
 	graph, err := NormalizeMusicBrainzRecordingLookup(result)
 	if err != nil {
 		return musicbrainz.ErrInvalidResponse
+	}
+	if recovering {
+		// Replay restores the original counters. A superseded response may
+		// settle the probe, but cannot displace the newer card.
+		ticket, err = service.cache.BeginRefresh(ctx, scope.ProviderSourceID, mbcatalog.LookupKey("recording", id), scope.ConfigurationIdentity)
+		if !manual && errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
+			return service.cache.AcceptSupersededRecordingProbe(ctx, probe)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return service.cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: persistence.MusicBrainzFetchedAt(ctx, service.now().UTC()), Payload: result.Raw, Graph: graph, RecordingProbe: &probe,

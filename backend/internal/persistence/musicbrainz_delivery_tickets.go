@@ -133,6 +133,10 @@ func (t *musicBrainzTickets) restore(data []byte, fetched time.Time) error {
 	return nil
 }
 
+func refreshCounterKey(source uuid.UUID, identity, key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(source.String()+"\x00"+identity+"\x00"+key)))
+}
+
 func reserveRefreshCounters(ctx context.Context, tx bun.Tx, source, provider uuid.UUID, identity, key string) (int64, int64, error) {
 	t := deliveryTickets(ctx)
 	var hash string
@@ -140,7 +144,7 @@ func reserveRefreshCounters(ctx context.Context, tx bun.Tx, source, provider uui
 		if t.probeReleases != nil && !t.replay {
 			return 0, 0, ErrMusicBrainzDeliveryJournal
 		}
-		hash = fmt.Sprintf("%x", sha256.Sum256([]byte(source.String()+"\x00"+identity+"\x00"+key)))
+		hash = refreshCounterKey(source, identity, key)
 		if t.replay {
 			order := t.Orders[hash]
 			var current bool

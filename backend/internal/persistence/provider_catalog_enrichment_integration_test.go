@@ -333,9 +333,18 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 			if n, err := executor.ReserveAttempt(ctx, first); err != nil || n != 1 {
 				t.Fatalf("reserve first page: %d %v", n, err)
 			}
+			if _, err := executor.Replay(ctx, second); !errors.Is(err, ErrMusicBrainzDeliveryJournal) {
+				t.Fatalf("unsettled reservation must not allow a continuation: %v", err)
+			}
 			page := musicbrainz.DeliveryOutcome{Attempt: 1, Status: 200, Reason: "ok", Payload: []byte(`{"recording-offset":0}`)}
 			if err := executor.Complete(ctx, first, page); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := executor.Replay(ctx, second); !errors.Is(err, musicbrainz.ErrDispatchUsed) {
+				t.Fatalf("completed page must require a successor: %v", err)
+			}
+			if _, err := executor.ReserveAttempt(ctx, second); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("second reservation bypassed the delivery fence: %v", err)
 			}
 			at := time.Now().UTC().Add(-time.Second)
 			continuation := musicbrainz.DeliveryOutcome{Reason: "continuation"}
