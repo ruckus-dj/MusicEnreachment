@@ -23,6 +23,47 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// The transport is entered only after ReserveAttempt commits. Move the
+// schedule clock here, before returning either a 200 or a 404. No other
+// page may protect this job from the real concurrent scheduler.
+func expirePublishedOnWire(t *testing.T, ctx context.Context, db *bun.DB, args PublishedSearchArgs, endpoint string) {
+	t.Helper()
+	d, ok := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
+	if !ok {
+		t.Fatal("wire without delivery")
+	}
+	source := AutomaticFallbackProviderSource{ID: args.SourceID, Endpoint: endpoint, ConfigurationIdentity: args.ConfigurationIdentity}
+	var fingerprint string
+	if err := db.NewRaw(`UPDATE catalog_search_schedule s SET retry_after=clock_timestamp()-interval '1 second'
+		FROM river_job j, provider_musicbrainz_delivery page, provider_source src
+		WHERE s.delivery_id=? AND j.id=? AND src.id=s.source_id AND s.mb_river_job_id=j.id
+		AND page.state='reserved' AND page.attempts=1 AND page.job_id=j.id
+		AND page.river_attempt=j.attempt AND page.attempted_at=j.attempted_at
+		AND page.obligation=j.metadata->>'mb_scope'
+		AND NOT EXISTS (SELECT FROM provider_musicbrainz_delivery p WHERE p.obligation=page.obligation AND p.state IN ('complete','failed'))
+		RETURNING page.fingerprint,src.provider_id`, args.DeliveryID, d.job.ID).Scan(ctx, &fingerprint, &source.ProviderID); err != nil {
+		t.Fatalf("no isolated in-flight request: %v", err)
+	}
+	// A mismatched claim cannot use the real reservation or change its lease.
+	stale, job := *d, *d.job
+	job.Attempt++
+	stale.job = &job
+	err := stale.Fail(ctx, musicbrainz.DeliveryRequest{Fingerprint: fingerprint},
+		musicbrainz.DeliveryOutcome{Attempt: 1, Status: 401, Reason: "http_status"})
+	if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		t.Fatalf("foreign settlement: %v", err)
+	}
+	if err := NewProviderCacheRepository(db).SchedulePublishedSearch(ctx, d.client, "musicbrainz", &source, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var kept bool
+	if err := db.NewRaw(`SELECT retry_after<=clock_timestamp() AND last_success_at IS NULL
+		FROM catalog_search_schedule WHERE delivery_id=? AND mb_river_job_id=?`,
+		args.DeliveryID, d.job.ID).Scan(ctx, &kept); err != nil || !kept {
+		t.Fatalf("scheduler replaced or renewed a live request: %v", err)
+	}
+}
+
 // Exercise the real schedule reservation, successor transaction and late ACK.
 // The surrounding CURRENT fixture otherwise uses a fixed business clock.
 func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.Tx], args PublishedSearchArgs, album PublishedAlbum, now time.Time, endpoint string) {
@@ -60,6 +101,7 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		}
 		if req.URL.Path == "/ws/2/release/"+missing {
 			lookups++
+			expirePublishedOnWire(t, req.Context(), db, args, endpoint)
 			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header),
 				Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
 		}
@@ -68,6 +110,7 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 			t.Fatal("wrong published search request")
 		}
 		if calls == 1 {
+			exec(`UPDATE catalog_search_schedule SET retry_after=clock_timestamp()-interval '1 second' WHERE delivery_id=?`, args.DeliveryID)
 			return nil, context.DeadlineExceeded
 		}
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header),
@@ -174,6 +217,19 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 			accept()
 		}
 	}
+	// River records the claim before starting its worker timeout. Model
+	// both boundaries crossing on the wire without a fifteen-minute sleep.
+	ageClaim := func(row *rivertype.JobRow) {
+		t.Helper()
+		var started time.Time
+		if err := db.NewRaw(`UPDATE river_job SET attempted_at=clock_timestamp()-interval '15 minutes 1 second'
+			WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING attempted_at`,
+			row.ID, row.Attempt, row.AttemptedAt).Scan(ctx, &started); err != nil {
+			t.Fatal(err)
+		}
+		row.AttemptedAt = &started
+	}
+	ageClaim(root)
 	delivery := bind(root, album)
 	miss(delivery, true)
 	snapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, endpoint, args.ConfigurationIdentity, nil, nil)
@@ -341,6 +397,9 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 			t.Fatal(err)
 		}
 		root = lateClaim(first, 0)
+		if pages == 1 {
+			ageClaim(root) // Retry must still transfer the dispatched attempt.
+		}
 		reject(delivery, false)
 		delivery = bind(root, album)
 	}
@@ -526,6 +585,7 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: "https://fixture.invalid",
 		ConfigurationIdentity: args.ConfigurationIdentity, HTTPClient: &http.Client{Transport: lyricsTransport(func(req *http.Request) (*http.Response, error) {
 			sends++
+			expirePublishedOnWire(t, req.Context(), db, args, f.source.Endpoint)
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(page)), Request: req}, nil
 		})}})
 	if err != nil {

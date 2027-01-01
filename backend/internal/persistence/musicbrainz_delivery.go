@@ -287,6 +287,9 @@ func (d *musicBrainzDelivery) finish(ctx context.Context, req musicbrainz.Delive
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if _, ok := d.args.(*PublishedSearchArgs); ok {
+			ctx = context.WithValue(ctx, publishedSettlementKey{}, publishedSettlement{req.Fingerprint, out.Attempt})
+		}
 	}
 	var next int64
 	// An unsent request can move to a successor before ReserveAttempt.

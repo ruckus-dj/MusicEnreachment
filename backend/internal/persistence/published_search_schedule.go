@@ -102,7 +102,8 @@ const publishedSearchDue = publishedSearchEligible + `
 // Match Replay's two settled states, including saved refusals. The live
 // owner can be a successor that hasn't started or a snoozed job whose
 // attempt was refunded. Neither the attempt count nor the writer's job ID
-// identifies the logical obligation. Pending and reserved alone don't pin it.
+// identifies the logical obligation. Only a running execution can still
+// settle its own reserved request. That exception never authorizes replay.
 const publishedLiveOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
 	AND j.id=s.mb_river_job_id AND j.kind='published_search_v1' AND j.queue='` + MusicBrainzFetchQueue + `'
 	AND j.state IN ('available','scheduled','running','retryable')
@@ -114,7 +115,12 @@ const publishedLiveOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
 const publishedSettledPage = `EXISTS (SELECT FROM provider_musicbrainz_delivery page
 		WHERE page.obligation=j.metadata->>'mb_scope' AND page.state IN ('complete','failed'))`
 
-const publishedPageOwner = publishedLiveOwner + " AND " + publishedSettledPage
+const publishedInFlight = `j.state='running' AND page.obligation=j.metadata->>'mb_scope'
+	AND page.state='reserved' AND page.job_id=j.id AND page.river_attempt=j.attempt
+	AND page.attempted_at=j.attempted_at`
+
+const publishedPageOwner = publishedLiveOwner + " AND (" + publishedSettledPage +
+	" OR EXISTS (SELECT FROM provider_musicbrainz_delivery page WHERE " + publishedInFlight + "))"
 
 func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {
 	args := PublishedSearchArgs{Code: code, DeliveryID: uuid.New()}

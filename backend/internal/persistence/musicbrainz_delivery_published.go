@@ -16,6 +16,13 @@ import (
 
 type publishedInputsKey struct{}
 
+type publishedSettlementKey struct{}
+
+type publishedSettlement struct {
+	fingerprint string
+	attempt     int
+}
+
 type publishedInputs struct {
 	album         PublishedAlbum
 	digest        string
@@ -159,6 +166,29 @@ func lockPublishedDelivery(ctx context.Context, tx bun.Tx, args PublishedSearchA
 		return ErrMusicBrainzDeliveryJournal
 	}
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return err
+	}
+	if sent, ok := ctx.Value(publishedSettlementKey{}).(publishedSettlement); ok && !admission {
+		// Expiry can race the wire. Only finish may cross that boundary.
+		// Bridge to transfer or local processing from settlement, since
+		// River can start its worker timeout after attempted_at. Only the
+		// reserved -> outcome CAS may do this once, never a replay.
+		// The River stamp and the request CAS are checked again in this
+		// transaction. Any lost claim rolls back the lease with the result.
+		if _, _, err := publishedSearchLease(ctx, tx, args, time.Now()); err != nil {
+			return err
+		}
+		var id int64
+		err := tx.NewRaw(`UPDATE catalog_search_schedule s
+			SET retry_after=GREATEST(s.retry_after,clock_timestamp()+interval '15 minutes')
+			FROM river_job j, provider_musicbrainz_delivery page
+			WHERE s.release_id=? AND s.delivery_id=? AND j.id=?
+			AND page.fingerprint=? AND page.attempts=? AND `+publishedLiveOwner+`
+			AND `+publishedInFlight+` RETURNING j.id`,
+			args.ReleaseID, args.DeliveryID, jobID, sent.fingerprint, sent.attempt).Scan(ctx, &id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIncomingMatchConflict
+		}
 		return err
 	}
 	provider, err := lockPublishedSearch(ctx, tx, args, time.Now())
