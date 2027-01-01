@@ -294,7 +294,26 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if fallbackWindowClosed(owner.operation) {
 			return CurrentFallbackProviderFailure{Recording: len(missing.Recordings) > 0, RetryWindowExpired: true}
 		}
-		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
+		if missing.ReplayProbe {
+			// A consumed registration still owns the one-shot probe. A bare
+			// reservation cannot justify recovery. The MB executor checks the
+			// exact obligation, fingerprint and tickets before acceptance.
+			if route.Phase != MatchingAcquisitionCurrentFallbackWait || owner.jobQueue != MatchingLocalQueue ||
+				len(children) != 0 || owner.operation.StartedAt == nil {
+				return ErrCurrentFallbackScopeChanged
+			}
+			var saved bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM matching_delivery d
+				JOIN provider_musicbrainz_delivery j ON j.job_id=d.river_job_id
+				WHERE d.run_id=? AND d.operation_attempt=? AND d.recording_probe_mbid IS NOT NULL
+				AND NOT d.recording_probe_accepted AND j.state='complete' AND j.status=200)`,
+				runID, delivery.Attempt).Scan(ctx, &saved); err != nil {
+				return err
+			}
+			if !saved {
+				return CurrentFallbackProviderFailure{Recording: true}
+			}
+		} else if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
 			return err
 		}
 		observation.observeMissing(missing)
@@ -311,8 +330,8 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 				return err
 			}
 		}
-		if missing.Browse {
-			if owner.jobQueue != MatchingLocalQueue || len(missing.Recordings) < 2 || len(children) != 0 {
+		if missing.Browse || missing.ReplayProbe {
+			if owner.jobQueue != MatchingLocalQueue || !missing.ReplayProbe && len(missing.Recordings) < 2 || len(children) != 0 {
 				return errors.New("invalid fallback recording browse transition")
 			}
 			startedAt := owner.operation.StartedAt
@@ -555,7 +574,8 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 	delivery CurrentFallbackCalculationDelivery, order int64, cause error,
 ) (bool, error) {
 	var missing CurrentFallbackInputMissing
-	recheck := errors.Is(cause, ErrCurrentFallbackCalculationInputsChanged) || errors.Is(cause, ErrMatchingTargetNeedsRefresh) || errors.As(cause, &missing)
+	blocked := errors.Is(cause, ErrAutomaticScoreBlocked) && validSHA256(delivery.BlockedKey) && delivery.Scored == nil && order > 0
+	recheck := blocked || errors.Is(cause, ErrCurrentFallbackCalculationInputsChanged) || errors.Is(cause, ErrMatchingTargetNeedsRefresh) || errors.As(cause, &missing)
 	scopeChanged := errors.Is(cause, ErrCurrentFallbackScopeChanged)
 	var provider CurrentFallbackProviderFailure
 	expired := errors.As(cause, &provider) && provider.RetryWindowExpired
@@ -604,6 +624,18 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		owns := authority.Mode == "automatic" && generation.Owned && !generation.Superseded && (order < 1 || order > generation.Committed)
 		if generation.PendingUnbound && fallbackWindowClosed(owner.operation) {
 			owns = false
+		}
+		if owns && blocked {
+			if route.Phase != MatchingAcquisitionCurrentFallbackCalculation || owner.decision != nil {
+				return cause
+			}
+			wait, err := canWaitForFallbackReservation(ctx, tx, route, delivery.BlockedKey)
+			if err != nil {
+				return err
+			}
+			if !wait {
+				return cause
+			}
 		}
 		switch {
 		case owns && (expired || scopeChanged && !delivery.RetryFresh && fallbackWindowClosed(owner.operation)):

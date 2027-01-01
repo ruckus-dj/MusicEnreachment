@@ -249,8 +249,9 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
 	for _, scenario := range []string{"complete", "post-score sibling", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
+		"post-score successor", "post-score blocked",
 		"two cache settlements before run CAS", "browse complete", "browse partial", "browse probe replay",
-		"browse probe superseded", "browse page redelivery", "browse unauthorized",
+		"browse probe superseded", "browse probe restart", "browse page redelivery", "browse unauthorized",
 		"last recording", "incomplete search", "manual decision",
 		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
 		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
@@ -809,6 +810,16 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		}
 		checkDirect(0)
 		jobID := currentFallbackRunningJob(t, f)
+		deliverExtra := func() error {
+			t.Helper()
+			var extra int64
+			if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d JOIN operation o ON o.id=d.run_id
+				WHERE d.run_id=? AND d.consumed_at IS NULL AND d.river_job_id<>o.river_job_id`, f.runID).Scan(ctx, &extra); err != nil {
+				t.Fatal(err)
+			}
+			return deliver(extra, persistence.MatchingLocalQueue, 3*time.Minute)
+		}
+		var probeJob int64
 		work := func() error { return deliver(jobID, persistence.MusicBrainzFetchQueue, 30*time.Minute) }
 		continuation := func() {
 			t.Helper()
@@ -898,6 +909,47 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			if _, err := f.db.ExecContext(ctx, `ALTER TABLE matching_delivery DROP CONSTRAINT reject_probe`); err != nil {
 				t.Fatal(err)
 			}
+			probeJob = jobID
+			if scenario != "browse probe replay" {
+				// Only the job disappears. The accepted HTTP response and the
+				// probe registration must survive both recovery entry points.
+				if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, probeJob); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "browse probe restart" {
+					if err := f.repository.RecoverMatchingRuntime(ctx, client); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := f.repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, probeJob); err != nil {
+					t.Fatal(err)
+				}
+				parked, err := f.repository.GetOperation(ctx, f.runID)
+				if err != nil || parked == nil || parked.RiverJobID == nil {
+					t.Fatalf("missing replacement timer: %v", err)
+				}
+				timer := *parked.RiverJobID
+				if scenario == "browse probe superseded" {
+					// A late settlement can beat the timer even when both
+					// recordings are already present.
+					accepted, err := f.repository.GetOperation(ctx, search.ID)
+					if err != nil || accepted == nil {
+						t.Fatalf("missing accepted search: %v", err)
+					}
+					if err := operations.SucceedForProviderDelivery(ctx, accepted, accepted.ProviderExecutionEpoch, "provider_response_saved"); err != nil {
+						t.Fatal(err)
+					}
+					if err := deliverExtra(); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := deliver(timer, persistence.MatchingLocalQueue, 3*time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				jobID = currentFallbackRunningJob(t, f)
+				if timer == probeJob || jobID == timer || jobID == probeJob || calls != 3 || probes != 1 {
+					t.Fatalf("lost probe handoff: original=%d timer=%d replay=%d browse=%d probes=%d", probeJob, timer, jobID, calls, probes)
+				}
+				checkDirect(0)
+			}
 		}
 		if err := work(); err != nil {
 			t.Fatal(err)
@@ -930,7 +982,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		if probe {
 			var accepted bool
 			if err := f.db.NewRaw(`SELECT recording_probe_accepted AND recording_probe_mbid=? AND consumed_at IS NOT NULL
-				FROM matching_delivery WHERE run_id=? AND river_job_id=?`, recordingID, f.runID, jobID).Scan(ctx, &accepted); err != nil || !accepted || probes != 1 || calls != 3 {
+				FROM matching_delivery WHERE run_id=? AND river_job_id=?`, recordingID, f.runID, probeJob).Scan(ctx, &accepted); err != nil || !accepted || probes != 1 || calls != 3 {
 				t.Fatalf("probe replay accepted=%t probes=%d browse=%d err=%v", accepted, probes, calls, err)
 			}
 		}
@@ -941,12 +993,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			if err := operations.SucceedForProviderDelivery(ctx, child, fence.ExecutionEpoch, "provider_response_saved"); err != nil {
 				t.Fatal(err)
 			}
-			var extra int64
-			if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d JOIN operation o ON o.id=d.run_id
-				WHERE d.run_id=? AND d.consumed_at IS NULL AND d.river_job_id<>o.river_job_id`, f.runID).Scan(ctx, &extra); err != nil {
-				t.Fatal(err)
-			}
-			if err := deliver(extra, persistence.MatchingLocalQueue, 3*time.Minute); err != nil {
+			if err := deliverExtra(); err != nil {
 				t.Fatal(err)
 			}
 		} else {
@@ -978,7 +1025,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client, analysis: scenario == "post-score recovery", sibling: scenario == "post-score sibling"}
 		acquisition = service.NewMatchingAcquisitionService(observer, observer, client)
 		scorer = jobs.NewCurrentFallbackCalculationWorker(acquisition, observer, operations)
-		observer.run(scenario, search.ID, wake, score)
+		observer.run(scenario, search.ID, releaseID, recordingID, wake, score)
 		return
 	}
 	if settlementRace {
@@ -1329,7 +1376,141 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 	}
 }
 
-func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, wake func(), score func(int64)) {
+// Admit a second run with the same cards before the first parked worker
+// retires. The persisted owner, exact key and handoff require PostgreSQL.
+func (o *fallbackScoreObserver) checkSuccessor(releaseID, recordingID string, retire func(), blocked bool) {
+	t, f := o.t, o.fixture
+	ctx, admission := f.ctx, f.admission
+	inventory := persistence.NewSourceInventoryRepository(f.db)
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{admission.GroupID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &admission.EventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.DispatchPendingMatchingReconciliations(ctx, o.client); err != nil {
+		t.Fatal(err)
+	}
+	event, err := inventory.GetIncomingMatchingReconciliationEvent(ctx, admission.EventID)
+	if err != nil || event == nil || event.RegisteredJobID == nil {
+		t.Fatalf("missing second reconciliation: %v", err)
+	}
+	admission.EventRiverJobID = *event.RegisteredJobID
+	epoch, claimed, err := inventory.ClaimIncomingMatchingReconciliationDelivery(ctx, admission.EventID, admission.EventRiverJobID, 1)
+	if err != nil || !claimed {
+		t.Fatalf("claim second reconciliation: %v", err)
+	}
+	admission.EventDeliveryEpoch, admission.RequestGeneration = epoch, 2
+	f.runID = uuid.New()
+	admission.Parent = &persistence.Operation{ID: f.runID, Kind: "matching_evaluation_v1", State: "queued", Stage: "queued", Attempt: 1}
+	admission.ParentArgs = persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}
+	child := *admission.Provider.Operation
+	child.ID, child.RiverJobID = uuid.New(), nil
+	admission.Provider = persistence.MatchingProviderRequest{Operation: &child, Args: service.ProviderFetchOperationArgs{OperationID: child.ID}}
+	result, err := f.repository.AdmitAutomaticFallbackMatchingRun(ctx, o.client, admission)
+	if err != nil || result.AlreadyAdmitted || result.OriginalRunID != f.runID {
+		t.Fatalf("admit second generation: %v", err)
+	}
+	if err := inventory.AcknowledgeCurrentRequest(ctx, admission.GroupID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := inventory.MarkIncomingMatchingReconciliationComplete(ctx, admission.EventID, admission.EventRiverJobID, 1, epoch); err != nil || !done {
+		t.Fatalf("finish second reconciliation: %v", err)
+	}
+	provider := currentFallbackProviderFixture{sourceID: f.sourceID, identity: f.identity, providerID: admission.Source.ProviderID}
+	acquisition := service.NewMatchingAcquisitionService(f.repository, provider, o.client)
+	wake := func() {
+		t.Helper()
+		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, currentFallbackRunningJob(t, f), 1); err != nil || !handled || !changed {
+			t.Fatalf("wake second generation: %v", err)
+		}
+	}
+	cache := persistence.NewProviderCacheRepository(f.db)
+	for index := range admission.Plan.Stages {
+		acceptFallbackFixtureSearch(t, f, cache, index, releaseID, recordingID)
+		releaseID, recordingID = "", ""
+		if index == len(admission.Plan.Stages)-1 && !blocked {
+			// A check only at dispatch would miss the collision at worker start.
+			if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.01')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wake()
+	}
+	if !blocked {
+		if _, err := f.db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='matching_pair_threshold'`,
+			fmt.Sprint(o.start.Target.PairThreshold)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, f.repository, service.NewOperationsWithRiver(f.repository, o.client))
+	score := func() error {
+		t.Helper()
+		return worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+			JobRow: &rivertype.JobRow{ID: currentFallbackRunningJob(t, f), Attempt: 1},
+			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+		})
+	}
+	started, err := f.repository.GetOperation(ctx, f.runID)
+	if err != nil || started == nil || started.StartedAt == nil {
+		t.Fatalf("second run not started: %v", err)
+	}
+	if err := score(); err != nil {
+		t.Fatal(err)
+	}
+	var waiting bool
+	if err := f.db.NewRaw(`SELECT r.state='waiting_provider' AND r.pending_artist_decision IS NULL
+		AND old.pending_artist_decision->>'automatic_score_key'=?
+		AND g.blocked_mb_scores=jsonb_build_object(?::text,old.current_river_job_id)
+		AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id IN (r.id,old.id))
+		FROM matching_run r JOIN incoming_matching_generation g ON g.current_run_id=r.id
+		JOIN matching_run old ON old.id=? WHERE r.id=?`, o.key, o.key, o.fixture.runID, f.runID).Scan(ctx, &waiting); err != nil || !waiting {
+		t.Fatalf("second generation did not defer to prior owner: %v", err)
+	}
+	retire()
+	wake()
+	if blocked {
+		// A reservation without a persisted decision may be a failed scorer.
+		// It must stay blocked even though its job belongs to an older run.
+		current := readQuiescedMatchingGraph(t, f)
+		if current.CurrentJob == nil {
+			t.Fatal("missing second scoring delivery")
+		}
+		if err := f.repository.ReserveAutomaticScore(ctx, admission.GroupID, o.key, o.job); err != nil {
+			t.Fatal(err)
+		}
+		if err := score(); !errors.Is(err, persistence.ErrAutomaticScoreBlocked) {
+			t.Fatalf("bare reservation was retried: %v", err)
+		}
+		var sticky bool
+		if err := f.db.NewRaw(`SELECT g.blocked_mb_scores=jsonb_build_object(?::text,?::bigint)
+			AND o.river_job_id=? AND a.current_phase='fallback_current_calculation'
+			AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id=o.id)
+			FROM operation o JOIN incoming_matching_generation g ON g.current_run_id=o.id
+			JOIN matching_acquisition a ON a.run_id=o.id WHERE o.id=?`,
+			o.key, o.job, *current.CurrentJob, f.runID).Scan(ctx, &sticky); err != nil || !sticky {
+			t.Fatalf("blocked calculation changed ownership: %v", err)
+		}
+		return
+	}
+	if err := score(); err != nil {
+		t.Fatal(err)
+	}
+	var published bool
+	if err := f.db.NewRaw(`SELECT e.evaluation_evidence->>'automatic_score_key'=? AND o.started_at=? AND o.attempt=1
+		AND g.blocked_mb_scores='{}'::jsonb AND old.pending_artist_decision IS NULL
+		AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id=old.id)
+		FROM operation o JOIN incoming_matching_generation g ON g.current_run_id=o.id
+		JOIN incoming_match_evaluation e ON e.target_run_id=o.id JOIN matching_run old ON old.id=? WHERE o.id=?`,
+		o.key, *started.StartedAt, o.fixture.runID, f.runID).Scan(ctx, &published); err != nil || !published {
+		t.Fatalf("second generation did not publish the same key within its original attempt: %v", err)
+	}
+}
+
+func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, releaseID, recordingID string, wake func(), score func(int64)) {
 	t, f := o.t, o.fixture
 	ctx := f.ctx
 	before := readQuiescedMatchingGraph(t, f)
@@ -1442,6 +1623,10 @@ func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, wake fu
 		JOIN matching_run_target t ON t.group_id=g.group_id AND t.run_id=g.current_run_id
 		WHERE g.group_id=?`, f.runID, f.admission.GroupID).Scan(ctx, &retained); err != nil || !retained {
 		t.Fatalf("unrelated B displaced A or opened another generation: %v", err)
+	}
+	if scenario == "post-score successor" || scenario == "post-score blocked" {
+		o.checkSuccessor(releaseID, recordingID, wake, scenario == "post-score blocked")
+		return
 	}
 	wake()
 	score(first) // The previous worker cannot release its successor's key.

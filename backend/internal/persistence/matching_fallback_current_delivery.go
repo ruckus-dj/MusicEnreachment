@@ -24,6 +24,7 @@ type FallbackScoreKey func(context.Context, CurrentFallbackCalculationInput) (st
 
 type CurrentFallbackCalculationDelivery struct {
 	RecheckKey FallbackScoreKey `json:"-"`
+	BlockedKey string           `json:"-"`
 	Attempt    int
 	JobID      int64
 	Revision   int64

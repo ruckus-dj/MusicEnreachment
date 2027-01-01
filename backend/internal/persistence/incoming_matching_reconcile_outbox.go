@@ -248,10 +248,7 @@ func (repository *SourceInventoryRepository) ClaimIncomingMatchingReconciliation
 const matchingWakeMergeAllowedSQL = `NOT EXISTS (SELECT FROM catalog_search_schedule WHERE group_id IS NOT NULL
 				AND delivery_id IS NOT NULL AND retry_after>now())
 			AND NOT EXISTS (SELECT FROM incoming_matching_generation
-				WHERE pending_local_editions<>'{}'::jsonb AND requested_generation=reconciled_generation
-				AND requested_generation>0 AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
-				AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
-				AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))`
+				WHERE requested_generation=reconciled_generation AND ` + pendingLocalEditionSQL + `)`
 
 // CoalesceReadyMatchingWakes transfers notifications, never generations, to
 // the exact running delivery before it reads the current requests. The owner

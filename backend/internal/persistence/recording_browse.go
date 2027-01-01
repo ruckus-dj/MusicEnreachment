@@ -119,8 +119,8 @@ func (repository *ProviderCacheRepository) CheckRecordingBrowseEnabled(ctx conte
 	return CheckCatalogEnabled(ctx, repository.db, "musicbrainz")
 }
 
-// A probe belongs to one exact delivery. A replacement can read its outcome
-// for the same operation attempt but cannot complete the old reservation.
+// The active delivery owns acceptance. A replacement for the same operation
+// attempt may settle the original registration only through journal replay.
 type RecordingProbe struct {
 	MBID         string
 	Accepted     bool
@@ -130,6 +130,7 @@ type RecordingProbe struct {
 	runID        uuid.UUID
 	attempt      int
 	registration int64
+	replaced     bool
 }
 
 type recordingProbeReservationKey struct{}
@@ -233,10 +234,15 @@ func (probe *RecordingProbe) lock(ctx context.Context, tx bun.Tx) error {
 	}
 	// Take a fresh snapshot after locking the run. Consumed registrations
 	// still own this attempt's probe.
-	err = tx.NewRaw(`SELECT recording_probe_mbid::text,recording_probe_accepted FROM matching_delivery
-		WHERE run_id=? AND operation_attempt=? AND recording_probe_mbid IS NOT NULL`, probe.runID, probe.attempt).Scan(ctx, &probe.MBID, &probe.Accepted)
+	var registration int64
+	err = tx.NewRaw(`SELECT id,recording_probe_mbid::text,recording_probe_accepted FROM matching_delivery
+		WHERE run_id=? AND operation_attempt=? AND recording_probe_mbid IS NOT NULL`, probe.runID, probe.attempt).Scan(ctx, &registration, &probe.MBID, &probe.Accepted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
+	}
+	if err == nil {
+		probe.replaced = probe.registration != registration
+		probe.registration = registration
 	}
 	return err
 }
@@ -254,8 +260,8 @@ func (probe RecordingProbe) accept(ctx context.Context, tx bun.Tx, ticket Provid
 	if current != probe {
 		return errMatchingClaimLost
 	}
-	if t := deliveryTickets(ctx); t != nil && t.probeReleases != nil {
-		if !t.replay || t.release == "" {
+	if t := deliveryTickets(ctx); probe.replaced || t != nil && t.probeReleases != nil {
+		if t == nil || t.probeReleases == nil || !t.replay || t.release == "" {
 			return errMatchingClaimLost
 		}
 		var revision int64

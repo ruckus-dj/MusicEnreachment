@@ -15,6 +15,31 @@ import (
 // Missing cards, a dirty target and a changed witness alone do not.
 var ErrCurrentFallbackScoreChanged = fmt.Errorf("fallback score projection changed: %w", ErrCurrentFallbackCalculationInputsChanged)
 
+// The generation row is already locked. A successful decision can outlive
+// its generation until the displaced wake retires it. Do not steal its key
+// or treat a failed or uncertain calculation as a recoverable decision.
+func canWaitForFallbackReservation(ctx context.Context, tx bun.Tx, route currentFallbackCalculationRoute, key string) (bool, error) {
+	var wait bool
+	// If settlement won the race since ReserveAutomaticScore, the same key
+	// is already free. The next worker must still reserve its own live key.
+	err := tx.NewRaw(`SELECT NOT jsonb_exists(g.blocked_mb_scores,?) OR EXISTS (
+		SELECT FROM matching_run_target t JOIN matching_run r ON r.id=t.run_id
+		JOIN operation o ON o.id=r.operation_id
+		JOIN matching_acquisition a ON a.run_id=r.id
+		WHERE t.group_id=g.group_id AND t.target_generation<? AND r.quiesced_at IS NULL
+		AND o.state IN ('queued','running') AND r.state IN ('queued','running','waiting_provider')
+		AND a.current_phase IN ('fallback_current_wait','fallback_current_calculation')
+		AND r.pending_artist_decision->'fallback'='true'::jsonb
+		AND r.pending_artist_decision->>'automatic_score_key'=?
+		AND r.pending_artist_decision->'attempt'=to_jsonb(o.attempt)
+		AND r.pending_artist_decision->'generation'=to_jsonb(t.target_generation)
+		AND r.pending_artist_decision->'phase_revision'=to_jsonb(a.revision)
+		AND r.pending_artist_decision->'reservation_job_id'=g.blocked_mb_scores->?::text)
+		FROM incoming_matching_generation g WHERE g.group_id=?`,
+		key, route.Generation, key, key, route.GroupID).Scan(ctx, &wait)
+	return wait, err
+}
+
 func (route currentFallbackCalculationRoute) decodeDecision(runID uuid.UUID) (*pendingArtistDecision, error) {
 	var d pendingArtistDecision
 	if decodeStrictJSON(route.Pending, &d) != nil || !d.Fallback || d.Version != 1 || d.RecoveryVersion != 0 ||

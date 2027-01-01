@@ -420,7 +420,12 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 		WHERE delivery_id=? RETURNING first_seen_at`, args.DeliveryID).Scan(ctx, &firstSeen); err != nil {
 		t.Fatal(err)
 	}
-	exec(`UPDATE catalog_search_schedule SET first_seen_at=LEAST(first_seen_at,clock_timestamp()-interval '10 years') WHERE delivery_id=?`, args.DeliveryID)
+	// The outer fixture advances a business clock. Recovery also compares
+	// the actual River start, so keep this worker's clock no later than it.
+	if err := db.NewRaw(`UPDATE catalog_search_schedule SET first_seen_at=LEAST(first_seen_at,clock_timestamp()-interval '10 years')
+		WHERE delivery_id=? RETURNING LEAST(?::timestamptz,clock_timestamp())`, args.DeliveryID, now).Scan(ctx, &now); err != nil {
+		t.Fatal(err)
+	}
 	const page = `{"count":1,"offset":0,"created":"2020-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist"}]}`
 	var sends, scores int
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: "https://fixture.invalid",
@@ -453,6 +458,16 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 					enqueue()
 				}
 				claim, stamp := publishedClaim(t, db, client, args, album, &logs)
+				if prewire {
+					// The job can also start just before the old reservation expires.
+					exec(`UPDATE catalog_search_schedule SET retry_after=clock_timestamp()+interval '1 minute'
+						WHERE delivery_id=?`, args.DeliveryID)
+					exec(`UPDATE track_publication SET generation=? WHERE position_id=?`, uuid.New(), f.position)
+					if err := RetainPublishedSearch(claim, args, time.Minute); !errors.Is(err, ErrIncomingMatchConflict) {
+						t.Fatalf("priority yield with changed CURRENT: %v", err)
+					}
+					exec(`UPDATE track_publication SET generation=? WHERE position_id=?`, album.Generations[f.position], f.position)
+				}
 				var minimum time.Time
 				if err := db.NewRaw(`SELECT GREATEST(retry_after,clock_timestamp()+interval '16 minutes')
 					FROM catalog_search_schedule WHERE delivery_id=?`, args.DeliveryID).Scan(ctx, &minimum); err != nil {
@@ -461,6 +476,10 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 				err := run(claim, f.cache, args, now, func(ctx context.Context, _ PublishedAlbum) (PublishedSearchResult, error) {
 					if !prewire {
 						t.Fatal("foreground work did not prevent evaluation")
+					}
+					if err := db.NewRaw(`SELECT retry_after=?::timestamptz+interval '15 minutes'
+						FROM catalog_search_schedule WHERE delivery_id=?`, stamp.AttemptedAt, args.DeliveryID).Scan(ctx, &retained); err != nil || !retained {
+						t.Fatalf("short reservation did not follow the execution start: %v", err)
 					}
 					enqueue()
 					_, err := provider.SearchArtists(ctx, "another page", 0, 1)
@@ -488,6 +507,49 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 		claim, stamp := publishedClaim(t, db, client, args, album, &logs)
 		if i > 0 && (stamp.JobID != previous.JobID || stamp.Attempt != previous.Attempt+1 || stamp.Reference() == previous.Reference()) {
 			t.Fatal("unexpected recovery execution")
+		}
+		if i == 1 {
+			// Neither the old stamp nor changed CURRENT may revive the lease.
+			if _, err := f.cache.ReadPublishedSearch(delivery, args, now); !errors.Is(err, ErrIncomingMatchConflict) {
+				t.Fatalf("expired page under old execution: %v", err)
+			}
+			// Commit a configuration change after the RR snapshot, before
+			// acquiring the shared gate. The source row deliberately survives.
+			err := db.RunInTx(claim, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.ExecContext(ctx, `SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+					return err
+				}
+				exec(`UPDATE app_setting SET setting_value='changed' WHERE setting_name='musicbrainz_config_identity'`)
+				cache := ProviderCacheRepository{db: tx}
+				_, err := cache.ReadPublishedSearch(ctx, args, now)
+				return err
+			})
+			exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, args.ConfigurationIdentity)
+			assertTrackEditionSQLState(t, err, "40001")
+			err = db.RunInTx(claim, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.ExecContext(ctx, `SELECT generation FROM track_publication WHERE position_id=?`, f.position); err != nil {
+					return err
+				}
+				exec(`UPDATE track_publication SET generation=? WHERE position_id=?`, uuid.New(), f.position)
+				cache := ProviderCacheRepository{db: tx}
+				_, err := cache.ReadPublishedSearch(ctx, args, now)
+				return err
+			})
+			assertTrackEditionSQLState(t, err, "40001")
+			if _, err := f.cache.ReadPublishedSearch(claim, args, now); !errors.Is(err, ErrIncomingMatchConflict) {
+				t.Fatalf("expired page with changed CURRENT: %v", err)
+			}
+			exec(`UPDATE track_publication SET generation=? WHERE position_id=?`, album.Generations[f.position], f.position)
+			// Even when every existing row still matches, the enclosing RR
+			// snapshot cannot establish that no new FIRST was committed.
+			err = db.RunInTx(claim, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+				cache := ProviderCacheRepository{db: tx}
+				_, err := cache.ReadPublishedSearch(ctx, args, now)
+				return err
+			})
+			if !errors.Is(err, ErrIncomingMatchConflict) {
+				t.Fatalf("renewal inside a pinned snapshot: %v", err)
+			}
 		}
 		previous, delivery = stamp, claim
 		var competitor bun.Tx
@@ -555,6 +617,21 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 			FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id WHERE s.delivery_id=? AND j.id=?`,
 			stamp.Attempt, stamp.AttemptedAt, f.source.ProviderID, args.DeliveryID, stamp.JobID).Scan(ctx, &retained); err != nil || !retained {
 			t.Fatalf("owner, page or application changed: %v", err)
+		}
+		// Let the scheduler observe an expired reservation while River still
+		// owes the retry. Model both clocks without a fifteen-minute sleep.
+		exec(`UPDATE river_job SET state='retryable',scheduled_at=clock_timestamp() WHERE id=?`, stamp.JobID)
+		exec(`UPDATE catalog_search_schedule SET retry_after=LEAST(?::timestamptz,clock_timestamp())-interval '1 second'
+			WHERE delivery_id=?`, now, args.DeliveryID)
+		source := AutomaticFallbackProviderSource{ID: f.source.ID, ProviderID: f.source.ProviderID,
+			Endpoint: f.source.Endpoint, ConfigurationIdentity: f.source.ConfigurationIdentity}
+		if err := f.cache.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.NewRaw(`SELECT delivery_id=? AND mb_river_job_id=? AND retry_after<=? AND last_success_at IS NULL
+			FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
+			args.DeliveryID, stamp.JobID, now, args.ReleaseID).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("scheduler replaced or renewed the retryable delivery: %v", err)
 		}
 	}
 	if err := db.NewRaw(`SELECT delivery_id IS NULL AND mb_river_job_id IS NULL AND retry_after IS NULL AND last_success_at=?

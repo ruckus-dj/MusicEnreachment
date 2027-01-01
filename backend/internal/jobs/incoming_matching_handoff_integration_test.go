@@ -771,6 +771,13 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 	event(fresh.Args.EventID, "dispatched")
 	exec(`DELETE FROM incoming_group WHERE id=?`, group)
 	exec(`UPDATE incoming_matching_generation SET requested_generation=2,pending_local_editions='{}' WHERE group_id=?`, group)
+	// An edit queued before a manual decision must survive, but the
+	// unrelated group's ready wakes below must still transfer together.
+	held := uuid.New()
+	exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'held')`, held)
+	exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,reconciled_generation,pending_local_editions)
+		VALUES (?,1,1,jsonb_build_object(?::text,?::text))`, held, uuid.New(), uuid.New())
+	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, held)
 	if released, err := store.ReleaseIncomingMatchingReconciliationClaim(ctx, owner.Args.EventID, owner.ID, 1, epoch); err != nil || !released {
 		t.Fatalf("release owner: %v %v", released, err)
 	}
@@ -866,8 +873,15 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 	if err := worker.Work(ctx, fresh); err != nil {
 		t.Fatalf("replayed absorbed delivery: %v", err)
 	}
+	// A corrected composition with explicit automatic authority must
+	// still protect the independent Local wake at the dirty boundary.
+	exec(`UPDATE incoming_group SET manual=true WHERE id=?`, held)
+	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, held)
+	if pending, err := store.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 1 || pending[0].GroupID != held || !pending[0].LocalOnly {
+		t.Fatalf("retained Local edit did not become actionable: %+v %v", pending, err)
+	}
 
-	// No automatic groups remain. Use a new generation for a removed group:
+	// Use a new generation for a removed group:
 	// transferring its wake must not acknowledge even this obsolete target.
 	target := uuid.New()
 	request := func() uuid.UUID {
@@ -915,6 +929,12 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 		t.Fatalf("dirty recovery dispatched current: %+v %v", e, err)
 	}
 	// Keep independent scheduled and addressed Local wakes even when dirty.
+	if outcome, err := prepare(); err != nil || outcome != persistence.IncomingMatchingGroupingRefresh {
+		t.Fatalf("returned automatic Local edit merged: %q %v", outcome, err)
+	}
+	exec(`DELETE FROM incoming_group_matching_authority WHERE group_id=?`, held)
+	exec(`DELETE FROM incoming_matching_generation WHERE group_id=?`, held)
+	exec(`DELETE FROM incoming_group WHERE id=?`, held)
 	exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'ready')`, group)
 	exec(`INSERT INTO catalog_search_schedule(group_id,code,delivery_id,retry_after,generation)
 		VALUES (?,'local',?,now()+interval '15 minutes',3)`, group, uuid.New())

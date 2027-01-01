@@ -186,6 +186,15 @@ const pendingLocalSearchSQL = `COALESCE(catalog_apply_receipt->>'code'='musicbra
 	AND local_catalog_result->>'generation' IS DISTINCT FROM requested_generation::text
 	AND NOT EXISTS (SELECT 1 FROM catalog_policy WHERE code='local' AND NOT enabled),false)`
 
+// Only an actionable edit needs an independent wake. A manual decision
+// retains the edit, and returning to automatic requests a new generation.
+const pendingLocalEditionSQL = `pending_local_editions <> '{}'::jsonb AND requested_generation>0
+	AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
+	AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
+	AND EXISTS (SELECT FROM incoming_group g
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE g.id=incoming_matching_generation.group_id AND ` + automaticMatchingRequestSQL + `)`
+
 // ReadPendingCurrentRequests returns the current obligations, never a frozen
 // source-event snapshot.
 func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx context.Context) ([]IncomingMatchingCurrentRequest, error) {
@@ -193,13 +202,7 @@ func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx cont
 	if err := repository.db.NewRaw(`SELECT group_id, requested_generation, reconciled_generation, `+pendingLocalSearchSQL+` AS resume_local
 			, requested_generation=reconciled_generation AS local_only
 		FROM incoming_matching_generation
-		WHERE requested_generation > reconciled_generation OR (
-			pending_local_editions <> '{}'::jsonb AND requested_generation>0
-			AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
-			AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
-			AND EXISTS (SELECT FROM incoming_group g
-				LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
-				WHERE g.id=incoming_matching_generation.group_id AND `+automaticMatchingRequestSQL+`))
+		WHERE requested_generation > reconciled_generation OR (`+pendingLocalEditionSQL+`)
 		ORDER BY group_id`).Scan(ctx, &requests); err != nil {
 		return nil, fmt.Errorf("read pending current incoming matching requests: %w", err)
 	}

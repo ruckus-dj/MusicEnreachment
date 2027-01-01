@@ -20,6 +20,7 @@ type publishedInputs struct {
 	album         PublishedAlbum
 	digest        string
 	releaseMisses map[string]bool
+	retaining     bool
 }
 
 type publishedReleaseKey struct{}
@@ -58,6 +59,67 @@ func WithPublishedSearchInputs(ctx context.Context, album PublishedAlbum) (conte
 	}), nil
 }
 
+// Only at the start of an execution, after the initial RR read.
+// Never wait for the competitor that caused the first NOWAIT
+// failure. Score, completion and any new send still require a live lease.
+func (d *musicBrainzDelivery) recoverPublishedPageOwner(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, album PublishedAlbum, now time.Time, live bool) error {
+	bound, _ := d.args.(*PublishedSearchArgs)
+	if bound == nil || *bound != args || args.EditionEvent != uuid.Nil || args.LocalChanges {
+		return ErrIncomingMatchConflict
+	}
+	ctx, err := WithPublishedSearchInputs(ctx, album)
+	if err != nil {
+		return err
+	}
+	input, _ := ctx.Value(publishedInputsKey{}).(publishedInputs)
+	j := d.job
+	var scope, digest string
+	// The previous provider_source can survive an endpoint change.
+	err = tx.NewRaw(`SELECT j.metadata->>'mb_scope',encode(sha256(convert_to(j.args::text,'UTF8')),'hex')
+		FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id
+		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+		WHERE s.release_id=? AND s.delivery_id=? AND j.id=? AND j.args=?::jsonb
+		AND j.state='running' AND j.attempt=? AND j.attempted_at=? AND j.attempt>1 AND `+publishedPageOwner+`
+		FOR SHARE OF a NOWAIT FOR UPDATE OF s,j NOWAIT`,
+		args.ReleaseID, args.DeliveryID, j.ID, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &scope, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		if live {
+			return nil // Ordinary retry without an accepted page. Never extend.
+		}
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return err
+	}
+	// Use the immutable execution start so another read cannot slide the lease.
+	until := j.AttemptedAt.Add(15 * time.Minute)
+	if !until.After(now) || input.digest == "" || scope != musicBrainzScope(args.Kind(), digest, args.ConfigurationIdentity, input.digest) {
+		return ErrIncomingMatchConflict
+	}
+	// A matching digest only proves the RR snapshot. Reject a concurrent
+	// replacement of CURRENT before extending this physical reservation.
+	// Never queue behind a publisher while holding the job and schedule.
+	if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{args.ReleaseID}); err != nil {
+		return matchingDestinationError(err)
+	}
+	// Bun implements nested transactions with savepoints. An enclosing
+	// RR transaction cannot see a new position, even after locking its parent.
+	var fresh bool
+	if err := tx.NewRaw(`SELECT current_setting('transaction_isolation')='read committed'`).Scan(ctx, &fresh); err != nil {
+		return err
+	}
+	if !fresh {
+		return ErrIncomingMatchConflict
+	}
+	if err := validatePublishedInputs(ctx, tx, args.ReleaseID, album); err != nil {
+		return err
+	}
+	return writeCurrentMatchingRow(ctx, tx, "recover published search",
+		`UPDATE catalog_search_schedule SET retry_after=? WHERE release_id=? AND code='musicbrainz'
+		AND delivery_id=? AND mb_river_job_id=? AND retry_after<?`,
+		until, args.ReleaseID, args.DeliveryID, j.ID, until)
+}
+
 // RetainPublishedSearch extends the same live reservation across a River
 // snooze. Use the replay fence: a saved 404 may not have been consumed yet.
 // No new request is reserved and no accepted page is changed.
@@ -70,6 +132,14 @@ func RetainPublishedSearch(ctx context.Context, args PublishedSearchArgs, wait t
 	if bound == nil || *bound != args {
 		return ErrMusicBrainzDeliveryJournal
 	}
+	// Recheck CURRENT as for a send, but keep the journal's replay fence:
+	// yielding does not consume, or require consumption of, a saved 404.
+	input, ok := ctx.Value(publishedInputsKey{}).(publishedInputs)
+	if !ok {
+		return ErrMusicBrainzDeliveryJournal
+	}
+	input.retaining = true
+	ctx = context.WithValue(ctx, publishedInputsKey{}, input)
 	return d.transaction(ctx, false, func(tx bun.Tx) error {
 		return writeCurrentMatchingRow(ctx, tx, "retain published search",
 			`UPDATE catalog_search_schedule SET retry_after=GREATEST(retry_after,
@@ -91,10 +161,10 @@ func lockPublishedDelivery(ctx context.Context, tx bun.Tx, args PublishedSearchA
 	if err != nil {
 		return err
 	}
-	if admission {
+	input, ok := ctx.Value(publishedInputsKey{}).(publishedInputs)
+	if admission || input.retaining {
 		// Follow publication's lock order. CURRENT can change after Replay
 		// while a request waits for the transport's admission gates.
-		input, ok := ctx.Value(publishedInputsKey{}).(publishedInputs)
 		if !ok {
 			return ErrMusicBrainzDeliveryJournal
 		}

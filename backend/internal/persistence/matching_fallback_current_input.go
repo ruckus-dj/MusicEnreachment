@@ -128,16 +128,17 @@ func readCurrentFallbackCalculationRoute(ctx context.Context, tx bun.Tx, runID u
 }
 
 type CurrentFallbackInputMissing struct {
-	StageIndex int
-	Search     bool
-	Releases   []string
-	Recordings []string
-	Layouts    []catalogdb.MatchingRelease
-	Unqueued   []string
-	Browse     bool
-	factSHA256 string
-	rankSHA256 string
-	required   []string
+	StageIndex  int
+	Search      bool
+	Releases    []string
+	Recordings  []string
+	Layouts     []catalogdb.MatchingRelease
+	Unqueued    []string
+	Browse      bool
+	ReplayProbe bool
+	factSHA256  string
+	rankSHA256  string
+	required    []string
 }
 
 func (missing CurrentFallbackInputMissing) Error() string {

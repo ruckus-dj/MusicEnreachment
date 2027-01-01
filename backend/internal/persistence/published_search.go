@@ -24,16 +24,39 @@ type PublishedSearchResult struct {
 // Release the read transaction before retrieving candidates.
 func (repository *ProviderCacheRepository) ReadPublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time) (PublishedAlbum, error) {
 	var album PublishedAlbum
+	d, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
+	var retry bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if _, err := lockPublishedSearch(ctx, tx, args, now); err != nil {
+		_, until, err := publishedSearchLease(ctx, tx, args, now)
+		if err != nil {
 			return err
 		}
-		var err error
+		live := until.After(now)
+		retry = args.Code == "musicbrainz" && d != nil && d.job != nil && d.job.Attempt > 1 && d.job.AttemptedAt != nil &&
+			until.Before(d.job.AttemptedAt.Add(15*time.Minute))
+		if !live && !retry {
+			return ErrIncomingMatchConflict
+		}
 		album, err = readPublishedCurrent(ctx, tx, args.ReleaseID)
 		return err
+	})
+	if err != nil || !retry {
+		return album, err
+	}
+	// FIRST can add a previously absent CURRENT even while the old RR
+	// snapshot remains readable. Reacquire all gates and read after locking.
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		_, until, err := publishedSearchLease(ctx, tx, args, now)
+		if err != nil {
+			return err
+		}
+		return d.recoverPublishedPageOwner(ctx, tx, args, album, now, until.After(now))
 	})
 	return album, err
 }

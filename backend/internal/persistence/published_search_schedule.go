@@ -99,6 +99,19 @@ const publishedSearchDue = publishedSearchEligible + `
 	AND GREATEST(COALESCE(s.last_success_at,s.first_seen_at),(s.edition_score_outcomes->>'wait:search')::timestamptz)
 		<= ?::timestamptz - COALESCE(policy.search_interval_hours,720)*interval '1 hour'`
 
+// River may retry a NOWAIT failure after the reservation expires. Keep only
+// this album's journal available to its live owner. A page may have been
+// accepted by a predecessor, so match the obligation, not the page's job ID.
+const publishedPageOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
+	AND j.id=s.mb_river_job_id AND j.kind='published_search_v1' AND j.queue='` + MusicBrainzFetchQueue + `'
+	AND j.state IN ('available','scheduled','running','retryable')
+	AND j.args->>'delivery_id'=s.delivery_id::text AND j.args->>'release_id'=s.release_id::text
+	AND j.args->>'code'=s.code AND j.args->>'source_id'=s.source_id::text
+	AND j.args->>'configuration_identity'=s.configuration_identity
+	AND NOT jsonb_exists_any(j.metadata,ARRAY['cancel_attempted_at','mb_successor','mb_terminal'])
+	AND EXISTS (SELECT FROM provider_musicbrainz_delivery page
+		WHERE page.obligation=j.metadata->>'mb_scope' AND page.state='complete')`
+
 func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {
 	args := PublishedSearchArgs{Code: code, DeliveryID: uuid.New()}
 	if code == "musicbrainz" && source != nil {
@@ -148,13 +161,16 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 				pairs.event IS NOT NULL OR changes.due OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
 					AND d.release_id=s.release_id)))
 			AND (s.retry_after IS NULL OR s.retry_after<=?)
+			AND NOT EXISTS (SELECT FROM river_job j WHERE pairs.event IS NULL AND j.attempt>0
+				AND s.source_id=? AND s.configuration_identity=?
+				AND `+publishedPageOwner+`)
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
 				WHERE busy.release_id IS NOT NULL AND busy.code=p.code
 				AND busy.delivery_id IS NOT NULL AND busy.retry_after>?)
 			ORDER BY GREATEST(COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),
 				(s.edition_score_outcomes->>CASE WHEN pairs.event IS NOT NULL THEN 'wait:pairs'
 					WHEN changes.due THEN 'wait:changes' ELSE 'wait:search' END)::timestamptz),s.release_id
-			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, uuid.Nil, now, sourceID, identity, now, code, code, now, now, now).
+			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, uuid.Nil, now, sourceID, identity, now, code, code, now, now, sourceID, identity, now).
 			Scan(ctx, &args.ReleaseID, &args.LocalChanges, &args.EditionEvent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -191,25 +207,34 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 // and when committing the result. The final UPDATE takes the schedule lock
 // after CURRENT and compares the delivery again, like publication settlement.
 func lockPublishedSearch(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time) (uuid.UUID, error) {
+	provider, until, err := publishedSearchLease(ctx, tx, args, now)
+	if err == nil && !until.After(now) {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	return provider, err
+}
+
+func publishedSearchLease(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time) (uuid.UUID, time.Time, error) {
 	if err := lockPublishedCatalog(ctx, tx, args, nil); err != nil {
-		return uuid.Nil, err
+		return uuid.Nil, time.Time{}, err
 	}
 	var providerID uuid.UUID
+	var until time.Time
 	sourceID, identity := args.sourceFields()
 	var owner *int64
 	if job, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery); job != nil && args.Code == "musicbrainz" {
 		owner = &job.job.ID
 	}
-	err := tx.NewRaw(`SELECT p.id`+publishedSearchFrom+`
+	err := tx.NewRaw(`SELECT p.id,s.retry_after`+publishedSearchFrom+`
 		JOIN catalog_search_schedule s ON s.release_id=d.release_id AND s.code=p.code
 		`+publishedSearchDue+`
 		AND s.pending_local_editions='{}'::jsonb
-		AND d.release_id=? AND s.delivery_id=? AND s.retry_after>?
+		AND d.release_id=? AND s.delivery_id=?
 		AND s.source_id IS NOT DISTINCT FROM ?
 		AND s.configuration_identity IS NOT DISTINCT FROM ?
-		AND (?::bigint IS NULL OR s.mb_river_job_id=?)`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity, owner, owner).Scan(ctx, &providerID)
+		AND (?::bigint IS NULL OR s.mb_river_job_id=?)`, args.Code, now, args.ReleaseID, args.DeliveryID, sourceID, identity, owner, owner).Scan(ctx, &providerID, &until)
 	if errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, ErrIncomingMatchConflict
+		return uuid.Nil, time.Time{}, ErrIncomingMatchConflict
 	}
-	return providerID, err
+	return providerID, until, err
 }

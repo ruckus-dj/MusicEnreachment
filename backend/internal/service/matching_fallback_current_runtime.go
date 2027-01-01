@@ -134,8 +134,16 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 				break
 			}
 			lastBrowse, needed = missing.StageIndex, missing.Unqueued
-		} else if !replayed && !delivery.Claim.RecordingDeadline.IsZero() && musicbrainz.HasDelivery(ctx) &&
-			errors.As(err, &blocked) && len(blocked.ProbeReleases) != 0 {
+		} else if !replayed && errors.As(err, &blocked) && len(blocked.ProbeReleases) != 0 {
+			if delivery.Claim.RecordingDeadline.IsZero() {
+				// A replacement timer or settlement wake has no MB executor.
+				// Keep the cursor and route only the saved probe for replay.
+				missing = persistence.CurrentFallbackInputMissing{ReplayProbe: true}
+				break
+			}
+			if !musicbrainz.HasDelivery(ctx) {
+				break
+			}
 			// A crash can separate journal completion from card acceptance.
 			// Pass no new targets: only replay of the saved probe is possible,
 			// even when just one card is missing. Rebuild readiness after it.
@@ -182,7 +190,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	case err == nil:
 		timing.enter(ctx, "dispatch")
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
-	case missing.Browse:
+	case missing.Browse || missing.ReplayProbe:
 		// The local wake set Browse on its copy and broke out of the loop.
 		// Extracting the original error again would erase that decision.
 		timing.enter(ctx, "dispatch")
@@ -273,6 +281,12 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 				return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order, err)
 			}
 			return false, err
+		}
+		// The key can drift between dispatch and execution. Only a refused
+		// reservation, before the scorer started, can wait for an older run.
+		if !layout.reserved && errors.Is(err, persistence.ErrAutomaticScoreBlocked) {
+			delivery.BlockedKey = layout.ScoreKey
+			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order, err)
 		}
 		return false, guard.interrupted(ctx, err)
 	}
