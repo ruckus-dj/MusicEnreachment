@@ -1353,6 +1353,9 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 	// (current artist calculation) or checks header dependencies under the run
 	// lock (release headers). A job already running needs a queued successor;
 	// a scheduled deadline is not a substitute for one.
+	// A settlement during calculation can outlive it and take over a parked
+	// wake after reconsideration. River tags are fixed at insertion, so use
+	// the run's immutable intent, not the phase observed at settlement.
 	var queued, fallback bool
 	err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM matching_run run
@@ -1365,8 +1368,8 @@ func (parent matchingDependencyWake) enqueue(ctx context.Context, tx bun.Tx, cli
 					OR (acquisition.current_phase='artist_release_headers' AND run.state IN ('queued','running','waiting_provider')))
 				AND candidate.kind='matching_evaluation_v1' AND candidate.state IN ('available','pending')
 				AND candidate.queue=? AND candidate.args=jsonb_build_object('operation_id',current.id::text)
-			), EXISTS (SELECT 1 FROM matching_acquisition WHERE run_id=? AND current_phase=?)`,
-		parent.RunID, MatchingLocalQueue, parent.RunID, MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &queued, &fallback)
+			), EXISTS (SELECT 1 FROM matching_acquisition WHERE run_id=? AND intent_version=?)`,
+		parent.RunID, MatchingLocalQueue, parent.RunID, matchingAutomaticFallbackAcquisitionIntentVersion).Scan(ctx, &queued, &fallback)
 	if err != nil {
 		return fmt.Errorf("coalesce matching dependency wake: %w", err)
 	}

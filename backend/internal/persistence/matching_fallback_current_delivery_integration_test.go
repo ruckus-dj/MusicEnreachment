@@ -710,7 +710,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client, analysis: scenario == "post-score recovery", sibling: scenario == "post-score sibling"}
 		acquisition = service.NewMatchingAcquisitionService(observer, observer, client)
 		scorer = jobs.NewCurrentFallbackCalculationWorker(acquisition, observer, operations)
-		observer.run(scenario, wake, score)
+		observer.run(scenario, search.ID, wake, score)
 		return
 	}
 	if settlementRace {
@@ -931,7 +931,7 @@ type fallbackScoreObserver struct {
 	*persistence.SetupManagerRepository
 	t                  *testing.T
 	fixture            fallbackSQLRun
-	client             persistence.RiverInserter
+	client             *river.Client[*sql.Tx]
 	analysis           bool
 	sibling            bool
 	key                string
@@ -1061,10 +1061,32 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 	}
 }
 
-func (o *fallbackScoreObserver) run(scenario string, wake func(), score func(int64)) {
+func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, wake func(), score func(int64)) {
 	t, f := o.t, o.fixture
 	ctx := f.ctx
 	before := readQuiescedMatchingGraph(t, f)
+	var extra int64
+	if scenario == "post-score recovery" {
+		// The receipt admitted calculation before the provider settled.
+		// Hold its real expedited wake until after the dirty transition.
+		accepted, err := f.repository.GetOperation(ctx, searchID)
+		if err != nil || accepted == nil {
+			t.Fatalf("read accepted search: %v", err)
+		}
+		operations := service.NewOperationsWithRiver(f.repository, o.client)
+		if err := operations.SucceedForProviderDelivery(ctx, accepted, accepted.ProviderExecutionEpoch, "provider_response_saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d
+			JOIN matching_run r ON r.id=d.run_id JOIN matching_acquisition a ON a.run_id=r.id
+			JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.run_id=? AND d.consumed_at IS NULL AND d.river_job_id<>r.current_river_job_id
+			AND a.current_phase=? AND j.kind='matching_evaluation_v1' AND j.queue=? AND j.state='available'
+			AND 'fallback_current_wait'=ANY(j.tags)`, f.runID, persistence.MatchingAcquisitionCurrentFallbackCalculation,
+			persistence.MatchingLocalQueue).Scan(ctx, &extra); err != nil {
+			t.Fatalf("missing tagged wake during calculation: %v", err)
+		}
+	}
 	check := func(state string, pending bool, writes int) int64 {
 		t.Helper()
 		graph := readQuiescedMatchingGraph(t, f)
@@ -1079,14 +1101,14 @@ func (o *fallbackScoreObserver) run(scenario string, wake func(), score func(int
 		ELSE r.pending_artist_decision IS NULL AND g.blocked_mb_scores='{}'::jsonb END
 		AND NOT EXISTS (SELECT FROM provider_musicbrainz_delivery)
 		AND (SELECT count(*) FROM matching_delivery WHERE run_id=r.id AND consumed_at IS NULL)=
-			CASE WHEN r.state='succeeded' THEN 0 ELSE 1 END
+			CASE WHEN r.state='succeeded' THEN 0 WHEN ? THEN 2 ELSE 1 END
 		AND (r.state='succeeded' OR EXISTS (
 			SELECT FROM matching_delivery d JOIN river_job j ON j.id=d.river_job_id
 			WHERE d.run_id=r.id AND d.consumed_at IS NULL AND d.river_job_id=r.current_river_job_id
 			AND j.kind=CASE WHEN r.state='waiting_provider' THEN 'matching_evaluation_v1' ELSE 'matching_fallback_calculation_v1' END))
 		FROM matching_run r JOIN matching_acquisition a ON a.run_id=r.id
 		JOIN incoming_matching_generation g ON g.group_id=? WHERE r.id=?`,
-			pending, o.key, o.start.Order, o.key, f.admission.GroupID, f.runID).Scan(ctx, &ok)
+			pending, o.key, o.start.Order, o.key, extra != 0, f.admission.GroupID, f.runID).Scan(ctx, &ok)
 		if err != nil || !ok || graph.RunState != state || graph.Dependencies != before.Dependencies ||
 			graph.Registrations != before.Registrations || graph.Evaluations != writes || graph.ApplyRequests != writes ||
 			o.published != writes || graph.CurrentJob == nil {
@@ -1109,20 +1131,28 @@ func (o *fallbackScoreObserver) run(scenario string, wake func(), score func(int
 		replacement := check("waiting_provider", true, 0)
 		// An expedited wake takes over the run while the reservation is
 		// still owned by the parked delivery. It must move that exact key.
-		var extra int64
-		if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
-			VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1,now()) RETURNING id`,
-			(persistence.MatchingEvaluationWakeArgs{}).Kind(), persistence.MatchingLocalQueue, f.runID).Scan(ctx, &extra); err != nil {
+		if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now()
+			WHERE id=? AND state='available'`, extra); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.db.ExecContext(ctx, `INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`,
-			f.runID, extra); err != nil {
-			t.Fatal(err)
+		row, err := o.client.JobGet(ctx, extra)
+		if err != nil || row == nil || row.Attempt != 1 || row.AttemptedAt == nil {
+			t.Fatalf("read expedited wake: %v", err)
+		}
+		job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: row}
+		if err := json.Unmarshal(row.EncodedArgs, &job.Args); err != nil || job.Args.OperationID != f.runID {
+			t.Fatalf("expedited wake args: %v", err)
 		}
 		acquisition := service.NewMatchingAcquisitionService(o, o, o.client)
-		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, extra, 1); err != nil || !handled || !changed {
-			t.Fatalf("expedited fallback wake: %t %t %v", handled, changed, err)
+		worker := jobs.NewMatchingEvaluationWorker(f.repository, &service.MatchingEvaluationService{}, service.NewOperations(f.repository)).WithAcquisition(acquisition)
+		if budget := worker.Timeout(job); budget != 180*time.Second {
+			t.Fatalf("expedited wake budget=%s", budget)
 		}
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: extra, Attempt: row.Attempt, AttemptedAt: *row.AttemptedAt}
+		if err := worker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), job); err != nil {
+			t.Fatal(err)
+		}
+		extra = 0
 		if replacement == wait || check("waiting_provider", true, 0) == replacement {
 			t.Fatal("missing or dirty wake was not replaced")
 		}
