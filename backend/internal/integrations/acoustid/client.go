@@ -244,9 +244,18 @@ func (c *Client) VerifyKeys(ctx context.Context, applicationKey, userKey string)
 	if response.mediaType != "application/json" {
 		return ErrResponse
 	}
-	var payload rawResponse
-	if json.Unmarshal(response.body, &payload) != nil || payload.Status != "ok" {
+	// A track ID probe needs only the lookup envelope, not fingerprint metadata.
+	var payload struct {
+		Status  string      `json:"status"`
+		Results []*struct{} `json:"results"`
+	}
+	if json.Unmarshal(response.body, &payload) != nil || payload.Status != "ok" || payload.Results == nil {
 		return ErrResponse
+	}
+	for _, result := range payload.Results {
+		if result == nil {
+			return ErrResponse
+		}
 	}
 	return nil
 }

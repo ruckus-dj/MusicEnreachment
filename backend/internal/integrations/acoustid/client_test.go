@@ -492,6 +492,37 @@ func TestVerifyKeysUsesTrackProbeAndAcceptsEmptyResult(t *testing.T) {
 	}
 }
 
+func TestVerifyKeysTrackResponse(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"track", `{"status":"ok","results":[{"id":"00000000-0000-4000-8000-000000000000","score":1}]}`, nil},
+		{"missing", `{"status":"ok"}`, ErrResponse},
+		{"null", `{"status":"ok","results":null}`, ErrResponse},
+		{"string", `{"status":"ok","results":"invalid"}`, ErrResponse},
+		{"object", `{"status":"ok","results":{}}`, ErrResponse},
+		{"null item", `{"status":"ok","results":[null]}`, ErrResponse},
+		{"scalar item", `{"status":"ok","results":[1]}`, ErrResponse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			base := acoustidTransportRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				defer func() { _ = req.Body.Close() }()
+				calls++
+				header := http.Header{"Content-Type": {"application/json"}}
+				return acoustidTransportResponse(req, http.StatusOK, header, io.NopCloser(strings.NewReader(test.body))), nil
+			})
+			client := NewClient(&http.Client{Transport: base}, nil)
+			err := client.VerifyKeys(t.Context(), applicationKey, userKey)
+			if !errors.Is(err, test.want) || calls != 1 {
+				t.Fatalf("VerifyKeys() = %v, calls = %d", err, calls)
+			}
+		})
+	}
+}
+
 func TestKeyResponseErrors(t *testing.T) {
 	const upstreamText = "private " + applicationKey + " " + userKey
 	for _, test := range []struct {
