@@ -21,16 +21,21 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// A NOWAIT round trip can fit in one monotonic clock tick on Windows.
-// Advance the real clock inside the observed SQL interval, keeping both
-// the PostgreSQL contention and the strict interval assertions intact.
+// Adjacent SQL events can share a monotonic clock tick on Windows.
+// Wait for the clock itself to advance, without changing recorded times.
+func waitPastLocalGuardTick(at int64) {
+	for localProviderTime() == at {
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type localGuardTickHook struct{}
 
 func (localGuardTickHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
-	if guard, ok := ctx.Value(localProviderGuardKey{}).(*localProviderGuard); ok && guard.begin != 0 && guard.end == 0 {
-		for localProviderTime() == guard.begin {
-			time.Sleep(time.Millisecond)
-		}
+	if guard, ok := ctx.Value(localProviderGuardKey{}).(*localProviderGuard); ok && guard.begin != 0 {
+		// Separate NOWAIT start from its result, then acquisition from
+		// the next validation query (including its nested read hook).
+		waitPastLocalGuardTick(max(guard.begin, guard.end))
 	}
 	return ctx
 }
@@ -244,6 +249,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		// conflict must fall outside its conservative attribution window.
 		var observed bytes.Buffer
 		readCtx := context.WithValue(probe, publishedLoggerKey{}, slog.New(slog.NewJSONHandler(&observed, nil)))
+		waitPastLocalGuardTick(holder.validated)
 		_, err = store.ReadLocalCatalogResult(readCtx, group, 1, target)
 		afterRollback()
 		assertTrackEditionSQLState(t, err, "55P03")
@@ -271,7 +277,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		}
 		begin, _ := conflictInterval(observed.Bytes(), stamp.Reference())
 		if !holder.locked || holder.end >= holder.validated || begin <= float64(holder.validated) {
-			t.Fatal("Local guard extended past validation")
+			t.Fatalf("Local guard extended past validation: locked=%t acquired=%d validated=%d begin=%.0f", holder.locked, holder.end, holder.validated, begin)
 		}
 		observed.Reset()
 		holder.log(readCtx, "save", context.Canceled)
@@ -289,6 +295,8 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		var nestedErr error
 		hook := &reservationBeforeQuery{needle: "SELECT id FROM provider_release WHERE provider_id=", run: func() {
 			_, nestedErr = store.ReadLocalCatalogResult(otherCtx, other, 1, target)
+			// The owner must finish validation strictly after this conflict.
+			waitPastLocalGuardTick(localProviderTime())
 		}}
 		reader, afterCommit := guardedStore(db.WithQueryHook(hook), "COMMIT")
 		recovered, err := reader.ReadLocalCatalogResult(readCtx, group, 1, target)
@@ -311,7 +319,8 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		acquired, hasStart := held["acquired_ns"].(float64)
 		validated, hasEnd := held["validated_ns"].(float64)
 		if !hasStart || !hasEnd || !(acquired < begin && end < validated) {
-			t.Fatal("competing NOWAIT was not strictly inside the committed Local guard")
+			t.Fatalf("competing NOWAIT was not strictly inside the committed Local guard: acquired=%v begin=%.0f end=%.0f validated=%v",
+				held["acquired_ns"], begin, end, held["validated_ns"])
 		}
 		var event map[string]any
 		if json.Unmarshal(logs.Bytes(), &event) != nil || len(event) != 9 ||

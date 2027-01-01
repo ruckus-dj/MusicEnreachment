@@ -90,6 +90,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 	const (
 		configurationChanged = -1
 		cooling              = -2
+		pausedExpired        = -3
 	)
 	t.Parallel()
 	sharedDB, sharedRegistry, sharedClient := newProviderRetryStore(t, false)
@@ -102,6 +103,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		retryAfter  time.Duration
 	}{
 		{"timeout recovers", []int{0, http.StatusOK}, 25, "provider_response_saved", "", 0},
+		{"pause outlasts lookup window", []int{0, pausedExpired}, 25, "provider_fetch_failed", "retry window expired", 0},
 		{"timeouts exhaust application budget", []int{0, 0, 0}, 25, persistence.MusicBrainzUnavailableStage, "timed out", 0},
 		{"timeouts exhaust smaller River budget", []int{0, 0}, 2, persistence.MusicBrainzUnavailableStage, "timed out", 0},
 		{"server error is terminal", []int{503}, 25, persistence.MusicBrainzUnavailableStage, "HTTP 503", 0},
@@ -116,7 +118,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			db, registry, client := sharedDB, sharedRegistry, sharedClient
-			if tt.retryAfter > 0 || tt.name == "timeout recovers" || slices.Contains(tt.statuses, configurationChanged) {
+			if tt.retryAfter > 0 || tt.name == "timeout recovers" || slices.Contains(tt.statuses, pausedExpired) || slices.Contains(tt.statuses, configurationChanged) {
 				db, registry, client = newProviderRetryStore(t, tt.retryAfter > 0)
 			}
 			repo := persistence.NewSetupManagerRepository(db)
@@ -205,7 +207,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				})
 				var snooze *river.JobSnoozeError
 				current := readScanDispatchOperation(t, ctx, repo, op.ID)
-				if !errors.As(err, &snooze) || requests != 1 || current.State != "queued" || current.StartedAt != nil ||
+				if !errors.As(err, &snooze) || requests != 1 || current.State != "queued" || current.StartedAt == nil ||
 					current.ProviderDeliveryClaimedAt != nil || current.RiverJobID == nil || *current.RiverJobID != *op.RiverJobID {
 					t.Fatalf("disabled lookup: err=%v requests=%d operation=%+v", err, requests, current)
 				}
@@ -239,6 +241,49 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if status == pausedExpired {
+					// Toggle through the same policy CAS as Settings. Neither the
+					// durable attempt nor its successor's pending debit may reset.
+					enable := func(enabled bool) {
+						t.Helper()
+						before, err := repo.ReadCatalogPolicies(ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var desired []persistence.CatalogPreference
+						for _, policy := range before {
+							if policy.Code == "musicbrainz" {
+								policy.Enabled = enabled
+							}
+							desired = append(desired, persistence.CatalogPreference{Code: policy.Code, Enabled: policy.Enabled})
+						}
+						if err := repo.UpdateCatalogPolicies(ctx, before, desired); err != nil {
+							t.Fatal(err)
+						}
+					}
+					enable(false)
+					paused := &river.Job[service.ProviderFetchOperationArgs]{
+						JobRow: &rivertype.JobRow{ID: *op.RiverJobID, MaxAttempts: tt.maxAttempts},
+						Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
+					}
+					err := runProviderDelivery(t, ctx, db, client, NewProviderFetchWorker(newFetch(), ops), paused)
+					var snooze *river.JobSnoozeError
+					current := readScanDispatchOperation(t, ctx, repo, op.ID)
+					if !errors.As(err, &snooze) || requests != wantRequests || current.State != "queued" ||
+						current.ProviderDeliveryClaimedAt != nil || current.RiverJobID == nil || *current.RiverJobID != paused.ID ||
+						current.Attempt != op.Attempt || current.StartedAt == nil || op.StartedAt == nil || !current.StartedAt.Equal(*op.StartedAt) {
+						t.Fatalf("pause changed lookup attempt: requests=%d error=%v", requests, err)
+					}
+					// Advance the stored start instead of sleeping during the pause.
+					var expired time.Time
+					if err := db.NewRaw(`UPDATE operation SET started_at=clock_timestamp()-interval '11 minutes'
+						WHERE id=? RETURNING started_at`, op.ID).Scan(ctx, &expired); err != nil {
+						t.Fatal(err)
+					}
+					enable(true)
+					makeProviderDeliveryDue(t, ctx, db, paused.ID)
+					op.StartedAt = &expired
+				}
 				if status == configurationChanged {
 					if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://new-provider.invalid"); err != nil {
 						t.Fatal(err)
@@ -255,6 +300,14 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				}
 				err := runProviderDelivery(t, ctx, db, client, worker, job)
 				current := readScanDispatchOperation(t, ctx, repo, op.ID)
+				if status == pausedExpired {
+					var preserved bool
+					if err := db.NewRaw(`SELECT EXISTS (SELECT FROM provider_musicbrainz_delivery
+						WHERE job_id=? AND state='pending' AND attempts=1)`, job.ID).Scan(ctx, &preserved); err != nil || !preserved ||
+						current.StartedAt == nil || !current.StartedAt.Equal(*op.StartedAt) {
+						t.Fatalf("expired lookup changed start or spent another attempt: %v", err)
+					}
+				}
 				var outcome string
 				var wakes int
 				if err := db.NewRaw(`SELECT coalesce(terminal_outcome,'') FROM matching_provider_dependency

@@ -527,6 +527,7 @@ func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected
 		return fmt.Errorf("provider operation delivery fencing is unavailable")
 	}
 	now := s.now()
+	var startedAt *time.Time
 	transition := func(operation *persistence.Operation) error {
 		if operation.State == "succeeded" || operation.State == "failed" {
 			return fmt.Errorf("operation is already final")
@@ -535,6 +536,7 @@ func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected
 		if state == "running" && operation.StartedAt == nil {
 			operation.StartedAt = &now
 		}
+		startedAt = operation.StartedAt
 		if state == "succeeded" {
 			operation.FinishedAt = &now
 		}
@@ -558,6 +560,11 @@ func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected
 	}
 	if !changed {
 		return fmt.Errorf("provider operation delivery is no longer current")
+	}
+	// The first delivery read its operation before this transition. Use the
+	// committed start for its request deadline, including time spent here.
+	if state == "running" && isDirectMusicBrainzLookupKind(expected.Kind) {
+		expected.StartedAt = startedAt
 	}
 	s.notify(expected.ID)
 	return nil

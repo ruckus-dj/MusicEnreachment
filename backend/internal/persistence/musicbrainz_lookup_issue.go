@@ -37,11 +37,13 @@ func (repository *ProviderCacheRepository) PauseMusicBrainzDelivery(ctx context.
 		}
 		return repository.deferMandatoryArtistSearch(ctx, fence, reserved, retryAt, budget)
 	}
-	// A paused queue can outlast the direct lookup window. Start its clock
-	// on resume, without resetting River attempts or replacing the job.
+	// A catalog pause releases the claim, not the direct lookup attempt.
+	// Keep its original deadline across snoozes, even if it already expired.
 	result, err := repository.db.ExecContext(ctx, operationWriteSQL(`UPDATE operation
 		SET provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1,
-			state='queued', stage='queued', started_at=NULL, updated_at=clock_timestamp()
+			state='queued', stage='queued', updated_at=clock_timestamp(),
+			started_at=CASE WHEN kind IN ('provider_artist_lookup','provider_release_lookup','provider_recording_lookup')
+				THEN started_at END
 		WHERE id=? AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
 		AND kind IN ('provider_artist_lookup','provider_release_lookup','provider_recording_lookup',
 			'provider_artist_search','provider_release_search','provider_recording_search','provider_artist_release_browse')

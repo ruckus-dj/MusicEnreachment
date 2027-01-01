@@ -709,15 +709,12 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	fetchKey := providerFetchKey{source.ID, config.Identity, *operation.ProviderCacheKey}
 	var lookupDeadline, notBefore time.Time
 	if boundedLookup && !persistence.MusicBrainzReplayOnly(ctx) {
-		started := operations.now()
-		if operation.StartedAt != nil {
-			started = *operation.StartedAt
+		// One durable attempt includes catalog pauses, queue waits between
+		// deliveries, admission and HTTP. Never restart it on a missing stamp.
+		if operation.StartedAt == nil {
+			return errors.New("missing MusicBrainz lookup start")
 		}
-		// This deadline is per durable attempt, not per River delivery. StartedAt is
-		// retained across retries except when a disabled catalog pauses the job.
-		// Queue waits between deliveries, admission and HTTP share this outer bound.
-		// The transport still gives each admitted request at most 60 seconds.
-		lookupDeadline = started.Add(persistence.MusicBrainzLookupRetryWindow)
+		lookupDeadline = operation.StartedAt.Add(persistence.MusicBrainzLookupRetryWindow)
 		if !operations.now().Before(lookupDeadline) {
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
