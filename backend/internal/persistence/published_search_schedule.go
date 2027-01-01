@@ -112,14 +112,18 @@ const publishedLiveOwner = `s.code='musicbrainz' AND NOT s.edition_reserved
 	AND j.args->>'configuration_identity'=s.configuration_identity
 	AND NOT jsonb_exists_any(j.metadata,ARRAY['cancel_attempted_at','mb_successor','mb_terminal'])`
 
-const publishedSettledPage = `EXISTS (SELECT FROM provider_musicbrainz_delivery page
-		WHERE page.obligation=j.metadata->>'mb_scope' AND page.state IN ('complete','failed'))`
+// A transport retry carries its debit across physical jobs in the same
+// scope, even without a single accepted page. A pre-wire deferral alone
+// carries no debit. Neither this predicate nor recovery grants a send.
+const publishedCheckpoint = `EXISTS (SELECT FROM provider_musicbrainz_delivery page
+		WHERE page.obligation=j.metadata->>'mb_scope' AND (page.state IN ('complete','failed')
+			OR (page.state='pending' AND page.attempts BETWEEN 1 AND 2)))`
 
 const publishedInFlight = `j.state='running' AND page.obligation=j.metadata->>'mb_scope'
 	AND page.state='reserved' AND page.job_id=j.id AND page.river_attempt=j.attempt
 	AND page.attempted_at=j.attempted_at`
 
-const publishedPageOwner = publishedLiveOwner + " AND (" + publishedSettledPage +
+const publishedPageOwner = publishedLiveOwner + " AND (" + publishedCheckpoint +
 	" OR EXISTS (SELECT FROM provider_musicbrainz_delivery page WHERE " + publishedInFlight + "))"
 
 func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {

@@ -575,11 +575,19 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 ) (bool, error) {
 	var missing CurrentFallbackInputMissing
 	blocked := errors.Is(cause, ErrAutomaticScoreBlocked) && validSHA256(delivery.BlockedKey) && delivery.Scored == nil && order > 0
-	recheck := blocked || errors.Is(cause, ErrCurrentFallbackCalculationInputsChanged) || errors.Is(cause, ErrMatchingTargetNeedsRefresh) || errors.As(cause, &missing)
+	if blocked {
+		if delivery.BlockedStart == nil || delivery.BlockedStart.Order != order || delivery.BlockedStart.Revision != delivery.Revision || delivery.RecheckKey == nil {
+			return false, cause
+		}
+		if err := repository.recoverBlockedFallbackOwner(ctx, client, runID, delivery.BlockedKey); err != nil {
+			return false, err
+		}
+	}
+	recheck := errors.Is(cause, ErrCurrentFallbackCalculationInputsChanged) || errors.Is(cause, ErrMatchingTargetNeedsRefresh) || errors.As(cause, &missing)
 	scopeChanged := errors.Is(cause, ErrCurrentFallbackScopeChanged)
 	var provider CurrentFallbackProviderFailure
 	expired := errors.As(cause, &provider) && provider.RetryWindowExpired
-	if !expired && !recheck && !scopeChanged && !errors.Is(cause, ErrIncomingMatchConflict) {
+	if !blocked && !expired && !recheck && !scopeChanged && !errors.Is(cause, ErrIncomingMatchConflict) {
 		return false, cause
 	}
 	var observation fallbackObservation
@@ -601,6 +609,13 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		owner, err := observeCurrentFallbackDeliveryOwner(ctx, tx, runID, delivery, route)
 		if err != nil || owner == nil {
 			return err
+		}
+		// Follow dispatch lock order. A busy score key proves neither
+		// completeness nor stability of the inputs we read before reserving.
+		var live CurrentFallbackCalculationInput
+		var inputErr error
+		if blocked {
+			live, inputErr = readCurrentFallbackCalculationForCommitTx(ctx, tx, runID, *delivery.BlockedStart)
 		}
 		authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, route.GroupID)
 		if err != nil {
@@ -636,8 +651,33 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 			if !wait {
 				return cause
 			}
+			switch {
+			case inputErr == nil:
+				if live.Exhausted && currentFallbackInputsEqual(delivery.BlockedStart.CurrentFallbackCalculationInput, live) {
+					key, err := delivery.RecheckKey(ctx, live)
+					if err != nil {
+						return err
+					}
+					recheck = key != delivery.BlockedKey
+				} else {
+					recheck = true
+				}
+			case errors.Is(inputErr, ErrCurrentFallbackScopeChanged):
+				scopeChanged = true
+			case errors.Is(inputErr, ErrCurrentFallbackCalculationInputsChanged), errors.Is(inputErr, ErrMatchingTargetNeedsRefresh), errors.As(inputErr, &missing):
+				recheck = true
+			default:
+				return inputErr
+			}
 		}
 		switch {
+		case owns && blocked && !recheck && !scopeChanged:
+			// Collection already finished. Only the reservation failed, before
+			// scoring. Keep the same cursor and re-read all inputs at claim.
+			job := CurrentFallbackCalculationJobArgs{OperationID: runID}
+			opts := job.InsertOpts()
+			opts.ScheduledAt = now.Add(5 * time.Second)
+			next = currentArtistTransition{state: "queued", stage: MatchingAcquisitionCurrentFallbackCalculation, job: job, opts: &opts}
 		case owns && (expired || scopeChanged && !delivery.RetryFresh && fallbackWindowClosed(owner.operation)):
 			next = expiredFallbackFailure(provider.Recording)
 		case owns && recheck && !scopeChanged:

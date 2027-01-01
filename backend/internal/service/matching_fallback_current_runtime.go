@@ -286,6 +286,8 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		// reservation, before the scorer started, can wait for an older run.
 		if !layout.reserved && errors.Is(err, persistence.ErrAutomaticScoreBlocked) {
 			delivery.BlockedKey = layout.ScoreKey
+			delivery.BlockedStart = &start
+			delivery.RecheckKey = currentFallbackScoreKey
 			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order, err)
 		}
 		return false, guard.interrupted(ctx, err)

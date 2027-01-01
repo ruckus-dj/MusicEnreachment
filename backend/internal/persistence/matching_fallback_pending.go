@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,34 @@ import (
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
+
+// A terminal notification can be late or lost. Use the normal recovery CAS
+// before locking the successor. A bare reservation is never proof of success.
+func (repository *SetupManagerRepository) recoverBlockedFallbackOwner(ctx context.Context, client RiverInserter, runID uuid.UUID, key string) error {
+	var candidate matchingRuntimeRecoveryCandidate
+	err := repository.db.NewRaw(`SELECT r.id AS run_id,o.attempt AS operation_attempt,
+		a.revision,a.current_phase,r.current_river_job_id
+		FROM matching_run_target current_target
+		JOIN incoming_matching_generation g ON g.group_id=current_target.group_id AND g.current_run_id=current_target.run_id
+		JOIN matching_run_target prior ON prior.group_id=g.group_id AND prior.target_generation<current_target.target_generation
+		JOIN matching_run r ON r.id=prior.run_id
+		JOIN operation o ON o.id=r.operation_id AND o.river_job_id=r.current_river_job_id
+		JOIN matching_acquisition a ON a.run_id=r.id
+		LEFT JOIN river_job j ON j.id=r.current_river_job_id
+		WHERE current_target.run_id=? AND r.quiesced_at IS NULL
+		AND a.current_phase IN ('fallback_current_wait','fallback_current_calculation')
+		AND r.pending_artist_decision->'fallback'='true'::jsonb
+		AND r.pending_artist_decision->>'automatic_score_key'=?
+		AND r.pending_artist_decision->'reservation_job_id'=g.blocked_mb_scores->?::text
+		AND (j.id IS NULL OR j.state IN ('completed','cancelled','discarded'))`, runID, key, key).Scan(ctx, &candidate)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && candidate.CurrentJob == nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return repository.recoverCurrentFallbackDelivery(ctx, client, candidate)
+}
 
 // Only a complete projection with a different key permits another score.
 // Missing cards, a dirty target and a changed witness alone do not.
@@ -29,6 +58,9 @@ func canWaitForFallbackReservation(ctx context.Context, tx bun.Tx, route current
 		WHERE t.group_id=g.group_id AND t.target_generation<? AND r.quiesced_at IS NULL
 		AND o.state IN ('queued','running') AND r.state IN ('queued','running','waiting_provider')
 		AND a.current_phase IN ('fallback_current_wait','fallback_current_calculation')
+		AND o.river_job_id=r.current_river_job_id
+		AND EXISTS (SELECT FROM matching_delivery owned WHERE owned.run_id=r.id
+			AND owned.river_job_id=r.current_river_job_id AND owned.operation_attempt=o.attempt AND owned.consumed_at IS NULL)
 		AND ((r.pending_artist_decision->'fallback'='true'::jsonb
 		AND r.pending_artist_decision->>'automatic_score_key'=?
 		AND r.pending_artist_decision->'attempt'=to_jsonb(o.attempt)
@@ -37,7 +69,7 @@ func canWaitForFallbackReservation(ctx context.Context, tx bun.Tx, route current
 		AND r.pending_artist_decision->'reservation_job_id'=g.blocked_mb_scores->?::text)
 		OR (r.pending_artist_decision IS NULL AND a.current_phase='fallback_current_calculation'
 			AND r.state='running' AND o.state='running' AND o.kind='matching_evaluation_v1'
-			AND o.river_job_id=r.current_river_job_id AND r.active_river_job_id=r.current_river_job_id
+			AND r.active_river_job_id=r.current_river_job_id
 			AND r.active_execution_epoch=r.execution_epoch AND EXISTS (
 				SELECT FROM matching_delivery d JOIN river_job j ON j.id=d.river_job_id
 				WHERE d.run_id=r.id AND d.operation_attempt=o.attempt AND d.consumed_at IS NULL

@@ -81,24 +81,24 @@ func (d *musicBrainzDelivery) recoverPublishedPageOwner(ctx context.Context, tx 
 	input, _ := ctx.Value(publishedInputsKey{}).(publishedInputs)
 	j := d.job
 	var scope, digest string
-	var settled bool
+	var checkpoint bool
 	// The previous provider_source can survive an endpoint change.
-	err = tx.NewRaw(`SELECT COALESCE(j.metadata->>'mb_scope',''),encode(sha256(convert_to(j.args::text,'UTF8')),'hex'),`+publishedSettledPage+`
+	err = tx.NewRaw(`SELECT COALESCE(j.metadata->>'mb_scope',''),encode(sha256(convert_to(j.args::text,'UTF8')),'hex'),`+publishedCheckpoint+`
 		FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id
 		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
 		WHERE s.release_id=? AND s.delivery_id=? AND j.id=? AND j.args=?::jsonb
 		AND j.state='running' AND j.attempt=? AND j.attempted_at=? AND `+publishedLiveOwner+`
 		FOR SHARE OF a NOWAIT FOR UPDATE OF s,j NOWAIT`,
-		args.ReleaseID, args.DeliveryID, j.ID, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &scope, &digest, &settled)
+		args.ReleaseID, args.DeliveryID, j.ID, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &scope, &digest, &checkpoint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrIncomingMatchConflict
 	}
 	if err != nil {
 		return err
 	}
-	if !settled {
+	if !checkpoint {
 		if live {
-			return nil // Ordinary execution without an accepted page. Never extend.
+			return nil // No accepted page or spent transport attempt. Never extend.
 		}
 		return ErrIncomingMatchConflict
 	}

@@ -23,15 +23,16 @@ const (
 type FallbackScoreKey func(context.Context, CurrentFallbackCalculationInput) (string, error)
 
 type CurrentFallbackCalculationDelivery struct {
-	RecheckKey FallbackScoreKey `json:"-"`
-	BlockedKey string           `json:"-"`
-	Attempt    int
-	JobID      int64
-	Revision   int64
-	Claim      MatchingDeliveryClaim
-	Scored     *ArtistScoreDecision `json:"-"`
-	RetryFresh bool
-	Deadline   time.Time
+	RecheckKey   FallbackScoreKey                 `json:"-"`
+	BlockedKey   string                           `json:"-"`
+	BlockedStart *CurrentFallbackCalculationStart `json:"-"`
+	Attempt      int
+	JobID        int64
+	Revision     int64
+	Claim        MatchingDeliveryClaim
+	Scored       *ArtistScoreDecision `json:"-"`
+	RetryFresh   bool
+	Deadline     time.Time
 }
 
 const currentFallbackRetryFreshStage = "retry:current_fallback_prerequisites"

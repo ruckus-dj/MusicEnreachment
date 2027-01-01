@@ -249,7 +249,7 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
 	for _, scenario := range []string{"complete", "post-score sibling", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
-		"post-score successor", "post-score blocked", "post-score active owner",
+		"post-score successor", "post-score blocked", "post-score active owner", "post-score lost owner",
 		"two cache settlements before run CAS", "browse complete", "browse partial", "browse probe replay",
 		"browse probe superseded", "browse probe restart", "browse page redelivery", "browse unauthorized",
 		"last recording", "incomplete search", "manual decision",
@@ -1388,13 +1388,28 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 	}
 }
 
-// Admit a second run with the same cards before the first parked worker
+type fallbackBlockedPublisher struct {
+	*persistence.SetupManagerRepository
+	change func()
+}
+
+func (p *fallbackBlockedPublisher) ReserveAutomaticScore(ctx context.Context, group uuid.UUID, key string, job int64) error {
+	err := p.SetupManagerRepository.ReserveAutomaticScore(ctx, group, key, job)
+	if errors.Is(err, persistence.ErrAutomaticScoreBlocked) && p.change != nil {
+		p.change()
+		p.change = nil
+	}
+	return err
+}
+
+// Admit a second run with the same cards before the first worker
 // retires. The persisted owner, exact key and handoff require PostgreSQL.
-func (o *fallbackScoreObserver) checkSuccessor(releaseID, recordingID string, blocked bool) func() {
+func (o *fallbackScoreObserver) checkSuccessor(releaseID, recordingID, scenario string) func() {
 	t, f := o.t, o.fixture
 	ctx, admission := f.ctx, f.admission
 	inventory := persistence.NewSourceInventoryRepository(f.db)
 	active := o.onReserved != nil
+	blocked := scenario == "post-score blocked"
 	if active {
 		// A return changes the admission and authority revision, not the
 		// scoring projection. Keep the old worker inside its reservation.
@@ -1470,7 +1485,18 @@ func (o *fallbackScoreObserver) checkSuccessor(releaseID, recordingID string, bl
 			t.Fatal(err)
 		}
 	}
-	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, f.repository, service.NewOperationsWithRiver(f.repository, o.client))
+	publisher := &fallbackBlockedPublisher{SetupManagerRepository: f.repository}
+	if blocked {
+		publisher.change = func() {
+			// A real change between reservation refusal and the locked read
+			// must go back to dispatch, even though the old key is still held.
+			if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.01')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, publisher, service.NewOperationsWithRiver(f.repository, o.client))
 	score := func() error {
 		t.Helper()
 		return worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
@@ -1478,26 +1504,60 @@ func (o *fallbackScoreObserver) checkSuccessor(releaseID, recordingID string, bl
 			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
 		})
 	}
+	// The collection cursor was complete when calculation was admitted.
+	// Simulate queue delay only for a durable decision, not a 120s worker.
+	if !active && !blocked {
+		if _, err := f.db.ExecContext(ctx, `UPDATE operation SET started_at=started_at-interval '31 minutes'
+			WHERE id IN (?,?)`, f.runID, o.fixture.runID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	started, err := f.repository.GetOperation(ctx, f.runID)
-	if err != nil || started == nil || started.StartedAt == nil {
+	if err != nil || started == nil || started.StartedAt == nil || started.RiverJobID == nil {
 		t.Fatalf("second run not started: %v", err)
 	}
 	if err := score(); err != nil {
 		t.Fatal(err)
 	}
 	var waiting bool
-	if err := f.db.NewRaw(`SELECT r.state='waiting_provider' AND r.pending_artist_decision IS NULL
+	if err := f.db.NewRaw(`SELECT r.pending_artist_decision IS NULL AND j.id<>? AND j.state='scheduled'
+		AND CASE WHEN ? THEN r.state='waiting_provider' AND a.current_phase='fallback_current_wait' AND j.kind='matching_evaluation_v1'
+			ELSE r.state='queued' AND a.current_phase='fallback_current_calculation' AND j.kind='matching_fallback_calculation_v1' AND j.max_attempts=1 END
 		AND CASE WHEN ? THEN old.pending_artist_decision IS NULL AND old.active_river_job_id=?
 			ELSE old.pending_artist_decision->>'automatic_score_key'=? END
 		AND g.blocked_mb_scores=jsonb_build_object(?::text,old.current_river_job_id)
 		AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id IN (r.id,old.id))
 		FROM matching_run r JOIN incoming_matching_generation g ON g.current_run_id=r.id
-		JOIN matching_run old ON old.id=? WHERE r.id=?`, active, o.job, o.key, o.key, o.fixture.runID, f.runID).Scan(ctx, &waiting); err != nil || !waiting {
+		JOIN matching_acquisition a ON a.run_id=r.id JOIN river_job j ON j.id=r.current_river_job_id
+		JOIN matching_run old ON old.id=? WHERE r.id=?`, *started.RiverJobID, blocked, active, o.job, o.key, o.key, o.fixture.runID, f.runID).Scan(ctx, &waiting); err != nil || !waiting {
 		t.Fatalf("second generation did not defer to prior owner: %v", err)
 	}
 	return func() {
-		wake()
+		if scenario == "post-score lost owner" {
+			// No terminal notification. A second collision must recover the
+			// old saved decision before it hands off the admitted calculation.
+			if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=(
+				SELECT current_river_job_id FROM matching_run WHERE id=?)`, o.fixture.runID); err != nil {
+				t.Fatal(err)
+			}
+			if err := score(); err != nil {
+				t.Fatal(err)
+			}
+			var released bool
+			if err := f.db.NewRaw(`SELECT g.blocked_mb_scores='{}'::jsonb AND r.state='queued'
+				AND old.pending_artist_decision IS NULL AND old.state='succeeded'
+				AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id IN (r.id,old.id))
+				FROM matching_run r JOIN incoming_matching_generation g ON g.current_run_id=r.id
+				JOIN matching_run old ON old.id=? WHERE r.id=?`, o.fixture.runID, f.runID).Scan(ctx, &released); err != nil || !released {
+				t.Fatalf("missing predecessor did not release its successful reservation: %v", err)
+			}
+		}
 		if blocked {
+			if _, err := f.db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='matching_pair_threshold'`,
+				fmt.Sprint(o.start.Target.PairThreshold)); err != nil {
+				t.Fatal(err)
+			}
+			wake()
 			// A reservation without a persisted decision may be a failed scorer.
 			// It must stay blocked even though its job belongs to an older run.
 			current := readQuiescedMatchingGraph(t, f)
@@ -1597,7 +1657,7 @@ func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, release
 			t.Fatal(err)
 		}
 		var resume func()
-		o.onReserved = func() { resume = o.checkSuccessor(releaseID, recordingID, false) }
+		o.onReserved = func() { resume = o.checkSuccessor(releaseID, recordingID, scenario) }
 		score(first)
 		if resume == nil || o.scored != 1 || o.published != 0 {
 			t.Fatal("active predecessor did not retire after its one score")
@@ -1664,9 +1724,11 @@ func (o *fallbackScoreObserver) run(scenario string, searchID uuid.UUID, release
 		WHERE g.group_id=?`, f.runID, f.admission.GroupID).Scan(ctx, &retained); err != nil || !retained {
 		t.Fatalf("unrelated B displaced A or opened another generation: %v", err)
 	}
-	if scenario == "post-score successor" || scenario == "post-score blocked" {
-		resume := o.checkSuccessor(releaseID, recordingID, scenario == "post-score blocked")
-		wake()
+	if scenario == "post-score successor" || scenario == "post-score blocked" || scenario == "post-score lost owner" {
+		resume := o.checkSuccessor(releaseID, recordingID, scenario)
+		if scenario != "post-score lost owner" {
+			wake()
+		}
 		resume()
 		return
 	}

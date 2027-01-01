@@ -344,6 +344,64 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 			WHERE delivery_id=?`, args.DeliveryID)
 		source := AutomaticFallbackProviderSource{ID: args.SourceID, ProviderID: snapshot.Source.ProviderID,
 			Endpoint: endpoint, ConfigurationIdentity: args.ConfigurationIdentity}
+		if calls == 1 {
+			// Isolate the actual transport debit from the settled prefix.
+			// Roll back the simulated claim before delivering the real retry.
+			for _, terminal := range []bool{true, false} {
+				err := db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM provider_musicbrainz_delivery
+						WHERE obligation=(SELECT metadata->>'mb_scope' FROM river_job WHERE id=?) AND state<>'pending'`, id); err != nil {
+						return err
+					}
+					if terminal {
+						if _, err := tx.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=clock_timestamp() WHERE id=?`, id); err != nil {
+							return err
+						}
+					}
+					probe := ProviderCacheRepository{db: tx}
+					if err := probe.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, time.Now()); err != nil {
+						return err
+					}
+					var kept bool
+					if err := tx.NewRaw(`SELECT delivery_id=? AND mb_river_job_id=? AND retry_after<=clock_timestamp()
+						FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
+						args.DeliveryID, id, args.ReleaseID).Scan(ctx, &kept); err != nil || kept == terminal {
+						t.Fatalf("pending debit terminal=%t kept=%t: %v", terminal, kept, err)
+					}
+					if terminal {
+						return stop
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp() WHERE id=?`, id); err != nil {
+						return err
+					}
+					row, err := client.JobGetTx(ctx, tx.Tx, id)
+					if err != nil {
+						return err
+					}
+					// Bun passes the parent transaction's context to nested callbacks.
+					// Give both read phases a parent bound to the simulated claim.
+					bound := bind(row, album)
+					if err := tx.RunInTx(bound, nil, func(_ context.Context, claimed bun.Tx) error {
+						reader := ProviderCacheRepository{db: claimed}
+						_, err := reader.ReadPublishedSearch(bound, args, time.Now())
+						return err
+					}); err != nil {
+						t.Fatalf("recover pending debit: %v", err)
+					}
+					if err := tx.NewRaw(`SELECT s.retry_after=j.attempted_at+interval '15 minutes'
+						AND d.attempts=1 AND d.state='pending' AND d.scheduled_at<=clock_timestamp()
+						FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id
+						JOIN provider_musicbrainz_delivery d ON d.obligation=j.metadata->>'mb_scope' AND d.job_id=j.id
+						WHERE s.delivery_id=? AND j.id=?`, args.DeliveryID, id).Scan(ctx, &kept); err != nil || !kept {
+						t.Fatalf("pending debit lost during recovery: %v", err)
+					}
+					return stop
+				})
+				if !errors.Is(err, stop) {
+					t.Fatal(err)
+				}
+			}
+		}
 		if attempt == 0 && pages == 0 || calls == 2 {
 			// Exercise the actual scheduler on both sides of the fence. Roll
 			// back each replacement so the real successor can still run.
@@ -462,7 +520,7 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		t.Fatalf("previous owner after transfer: %v calls=%d", err, calls)
 	}
 	exec(`UPDATE provider_musicbrainz_delivery SET scheduled_at=clock_timestamp() WHERE job_id=?`, next)
-	successor := claim(next)
+	successor := lateClaim(next, 0)
 	reject(delivery, false)
 	var retained bool
 	if err := db.NewRaw(`SELECT s.last_success_at IS NULL AND j.state='running' AND NOT EXISTS (
@@ -488,6 +546,10 @@ func checkPublishedDelivery(t *testing.T, db *bun.DB, client *river.Client[*sql.
 		if _, status, _ := musicbrainz.FailureDiagnostic(err); !musicbrainz.TerminalRequestFailure(err) || status != 401 || calls != 2 {
 			t.Fatalf("negative result %d: %v status=%d calls=%d", i, err, status, calls)
 		}
+	}
+	var attempts int
+	if err := db.NewRaw(`SELECT attempts FROM provider_musicbrainz_delivery WHERE job_id=? AND status=401 AND state='failed'`, next).Scan(ctx, &attempts); err != nil || attempts != 2 {
+		t.Fatalf("transport retry spent %d attempts: %v", attempts, err)
 	}
 	delivery = bind(successor, album)
 	miss(delivery, true)
