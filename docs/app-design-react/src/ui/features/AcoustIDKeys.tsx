@@ -138,8 +138,8 @@ export function AcoustIDKeys({
   function save() {
     if (!canSave) return;
     submit({
-      ...(application && { application_key: application }),
-      ...(user && { user_key: user }),
+      ...(application && { application_key: draft.application }),
+      ...(user && { user_key: draft.user }),
     });
   }
 

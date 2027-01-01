@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -226,5 +227,55 @@ func TestProviderFactoryRejectsStaleAcoustIDRevision(t *testing.T) {
 	}
 	if result.Available || requests.Load() != 0 {
 		t.Fatalf("result=%#v requests=%d; stale revision must not dispatch", result, requests.Load())
+	}
+}
+
+type credentialChangeWaiter func()
+
+func (change credentialChangeWaiter) Wait(context.Context) error { change(); return nil }
+
+func TestAcoustIDRechecksSavedPairBeforeSending(t *testing.T) {
+	for _, route := range []string{"lookup", "delivery", "user-only", "client-only"} {
+		t.Run(route, func(t *testing.T) {
+			values := map[string]string{settings.AcoustIDApplicationKey: "installed-client", settings.AcoustIDUserKey: "saved-user", settings.AcoustIDKeysVerifiedKey: "true"}
+			if route == "user-only" {
+				delete(values, settings.AcoustIDUserKey)
+				delete(values, settings.AcoustIDKeysVerifiedKey)
+			}
+			store := &revisionedProviderFactoryStore{providerFactoryStore: &providerFactoryStore{values: values}, revision: "original"}
+			registry := settings.New(store, nil)
+			transport := new(providerFactoryRoundTripper)
+			change := credentialChangeWaiter(func() {
+				// For delivery, simulate ABA with unchanged key values.
+				store.revision = "changed"
+				switch route {
+				case "lookup", "client-only":
+					delete(values, settings.AcoustIDUserKey)
+				case "user-only":
+					delete(values, settings.AcoustIDApplicationKey)
+				}
+			})
+			client := acoustid.NewClient(&http.Client{Transport: transport}, change)
+			factory := service.NewProviderFactory(registry, nil, nil, nil, client)
+			var err error
+			want := acoustid.ErrCredentialsChanged
+			switch route {
+			case "lookup":
+				_, err = factory.LookupAcoustID(t.Context(), "fingerprint", 123)
+			case "delivery":
+				_, err = factory.LookupAcoustIDUnderRevision(t.Context(), store.revision, "fingerprint", 123)
+			default:
+				setup := service.NewSetup(store, registry, settings.PlatformState{}, nil, nil).WithAcoustIDVerifier(client)
+				want = settings.ErrAcoustIDConfigurationChanged
+				if route == "user-only" {
+					err = setup.SetAcoustIDKeys(t.Context(), nil, new("candidate-user"))
+				} else {
+					err = setup.SetAcoustIDKeys(t.Context(), new("candidate-client"), nil)
+				}
+			}
+			if !errors.Is(err, want) || store.revision != "changed" || transport.calls.Load() != 0 || values[settings.AcoustIDApplicationKey] == "candidate-client" || values[settings.AcoustIDUserKey] == "candidate-user" {
+				t.Fatal("stale credentials were sent, accepted or misclassified")
+			}
+		})
 	}
 }

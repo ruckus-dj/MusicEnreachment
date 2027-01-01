@@ -61,6 +61,10 @@ type Options struct {
 	// ProgressiveInitial as the cap.
 	ProgressiveMax time.Duration
 
+	// BeforeDispatch revalidates a queued request after both waits, before the
+	// HTTP attempt. Setting this hook serializes admission.
+	BeforeDispatch func(context.Context) error
+
 	// Now and Random are injectable for deterministic tests.
 	Now    func() time.Time
 	Random func() float64
@@ -70,6 +74,7 @@ type Options struct {
 // transports it creates share its pacing and cooldown state.
 type Limiter struct {
 	pool               *providerpool.Pool
+	beforeDispatch     func(context.Context) error
 	now                func() time.Time
 	random             func() float64
 	startInterval      time.Duration
@@ -91,7 +96,7 @@ type Limiter struct {
 // owned by the caller; the limiter only gates request starts and records when a
 // response body has completed.
 func NewLimiter(options Options) *Limiter {
-	if options.Concurrency < 1 {
+	if options.Concurrency < 1 || options.BeforeDispatch != nil {
 		options.Concurrency = 1
 	}
 	if options.StartInterval < 0 {
@@ -123,6 +128,7 @@ func NewLimiter(options Options) *Limiter {
 
 	return &Limiter{
 		pool:               providerpool.New(options.Concurrency, 0),
+		beforeDispatch:     options.BeforeDispatch,
 		now:                options.Now,
 		random:             options.Random,
 		startInterval:      options.StartInterval,
@@ -157,6 +163,17 @@ func (t *limiterTransport) RoundTrip(request *http.Request) (*http.Response, err
 	if err := t.limiter.wait(request.Context()); err != nil {
 		closeRequestBody(request)
 		return nil, err
+	}
+	if check := t.limiter.beforeDispatch; check != nil {
+		if err := check(request.Context()); err != nil {
+			closeRequestBody(request)
+			return nil, err
+		}
+		// The check may have taken longer than the start interval. The serial
+		// permit is still ours, so pace the next request from actual dispatch.
+		t.limiter.mu.Lock()
+		t.limiter.lastStart = t.limiter.now()
+		t.limiter.mu.Unlock()
 	}
 	response, err := t.base.RoundTrip(request)
 	now := t.limiter.now()

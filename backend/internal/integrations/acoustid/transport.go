@@ -1,6 +1,8 @@
 package acoustid
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -39,12 +41,45 @@ func NewPublicTransport(base http.RoundTripper) http.RoundTripper {
 	return newPublicTransport(base, defaultPublicGate())
 }
 
+type publicTransport struct{ http.RoundTripper }
+
+type credentialCheckKey struct{}
+
+var ErrCredentialsChanged = errors.New("AcoustID credentials changed before dispatch")
+
+// WithCredentialCheck revalidates the original configuration after admission.
+// The callback must not hold any database lock across the HTTP request.
+func WithCredentialCheck(ctx context.Context, check func(context.Context) (bool, error)) context.Context {
+	return context.WithValue(ctx, credentialCheckKey{}, check)
+}
+
+func checkCredentials(ctx context.Context) error {
+	check, _ := ctx.Value(credentialCheckKey{}).(func(context.Context) (bool, error))
+	if check == nil {
+		return ctx.Err()
+	}
+	bounded, cancel := context.WithTimeout(ctx, RequestTimeout)
+	defer cancel()
+	current, err := check(bounded)
+	if cause := bounded.Err(); cause != nil {
+		return cause
+	}
+	if err != nil {
+		return ErrRequest
+	}
+	if !current {
+		return ErrCredentialsChanged
+	}
+	return nil
+}
+
 func newPublicTransport(base http.RoundTripper, gate *providerthrottle.Limiter) http.RoundTripper {
-	return gate.Transport(providerthrottle.WithAttemptTimeout(base, RequestTimeout))
+	return publicTransport{gate.Transport(providerthrottle.WithAttemptTimeout(base, RequestTimeout))}
 }
 
 func newPublicGate(options providerthrottle.Options) *providerthrottle.Limiter {
 	options.Concurrency = 1
+	options.BeforeDispatch = checkCredentials
 	options.StartInterval = PublicMinimumStartInterval
 	options.RetryAfterStatuses = []int{http.StatusTooManyRequests}
 	options.ProgressiveStatus = http.StatusTooManyRequests

@@ -396,6 +396,13 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 		}
 	}
 
+	// Public transports perform this check inside the shared gate, after
+	// cooldown. Direct transports have only the optional waiter above.
+	if _, public := c.httpClient.Transport.(publicTransport); !public {
+		if err := checkCredentials(ctx); err != nil {
+			return formResponse{}, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return formResponse{}, ErrInvalidInput
@@ -416,6 +423,9 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 	}
 	response, err := transportClient.Do(req)
 	if err != nil {
+		if errors.Is(err, ErrCredentialsChanged) {
+			return formResponse{}, ErrCredentialsChanged
+		}
 		// The public limiter can fail before the observed HTTP transport runs.
 		if trace != nil && provideractivity.FailedStage(ctx) == provideractivity.StageHTTPRequest {
 			trace.record("", failureCause(err))

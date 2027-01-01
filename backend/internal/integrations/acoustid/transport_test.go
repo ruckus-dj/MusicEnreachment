@@ -2,6 +2,7 @@ package acoustid
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -173,4 +174,65 @@ func TestPublicRateConstantsNeverBurstAboveThreePerSecond(t *testing.T) {
 	if PublicMinimumStartInterval > time.Second/PublicRequestsPerSecond+time.Nanosecond {
 		t.Fatalf("start interval %s is more conservative than one-third second rounded up", PublicMinimumStartInterval)
 	}
+}
+
+func TestPublicAcoustIDChecksCredentialsAfterCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var starts []time.Time
+		base := acoustidTransportRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+			starts = append(starts, time.Now())
+			headers := http.Header{"Content-Type": {"application/json"}}
+			if len(starts) == 1 {
+				headers.Set("Retry-After", "3")
+				return acoustidTransportResponse(request, http.StatusTooManyRequests, headers, http.NoBody), nil
+			}
+			return acoustidTransportResponse(request, http.StatusOK, headers, io.NopCloser(strings.NewReader(`{"status":"ok","results":[]}`))), nil
+		})
+		transport := newPublicTransport(base, newPublicGate(providerthrottle.Options{}))
+		lookup := newPublicLookupClient("https://acoustid.test/lookup", transport)
+		probe := NewClientWithEndpoint(&http.Client{Transport: transport, Timeout: RequestTimeout}, nil, "https://acoustid.test/lookup")
+		if err := probe.VerifyKeys(t.Context(), applicationKey, userKey); err == nil {
+			t.Fatal("missing 429")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cancelled := WithCredentialCheck(ctx, func(ctx context.Context) (bool, error) {
+			cancel()
+			return false, ctx.Err()
+		})
+		if err := checkCredentials(cancelled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled guard: %v", err)
+		}
+		expired := WithCredentialCheck(t.Context(), func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		})
+		checks := 0
+		stale := WithCredentialCheck(t.Context(), func(context.Context) (bool, error) {
+			checks++
+			return time.Since(starts[0]) < 3*time.Second, nil
+		})
+		if _, err := lookup.Lookup(stale, applicationKey, userKey, fingerprint, 180); !errors.Is(err, ErrCredentialsChanged) || checks != 1 || len(starts) != 1 {
+			t.Fatal("lookup bypassed the post-cooldown revision check")
+		}
+		if err := probe.VerifyKeys(stale, applicationKey, userKey); !errors.Is(err, ErrCredentialsChanged) || checks != 2 || len(starts) != 1 {
+			t.Fatal("probe sent a stale partner")
+		}
+		slow := WithCredentialCheck(t.Context(), func(context.Context) (bool, error) {
+			time.Sleep(time.Second)
+			return true, nil
+		})
+		if _, err := lookup.Lookup(slow, applicationKey, userKey, fingerprint, 180); err != nil {
+			t.Fatal(err)
+		}
+		if err := probe.VerifyKeys(t.Context(), applicationKey, userKey); err != nil {
+			t.Fatal(err)
+		}
+		if len(starts) != 3 || starts[2].Sub(starts[1]) < PublicMinimumStartInterval {
+			t.Fatal("slow check broke public pacing")
+		}
+		if err := checkCredentials(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired guard: %v", err)
+		}
+	})
 }

@@ -56,6 +56,7 @@ func (s *SetupService) SetAcoustIDKeys(ctx context.Context, applicationKey, user
 	if err != nil {
 		return errors.New("cannot read AcoustID configuration")
 	}
+	saved := pair
 	if applicationKey != nil && userKey != nil &&
 		(strings.TrimSpace(pair.ApplicationKey) != "" || strings.TrimSpace(pair.UserKey) != "") &&
 		*applicationKey != pair.ApplicationKey && *userKey != pair.UserKey {
@@ -73,8 +74,11 @@ func (s *SetupService) SetAcoustIDKeys(ctx context.Context, applicationKey, user
 	if s.acoustIDVerifier == nil {
 		return ErrAcoustIDKeyValidationUnavailable
 	}
-	if err := s.acoustIDVerifier.VerifyKeys(ctx, pair.ApplicationKey, pair.UserKey); err != nil {
+	probe := guardAcoustIDSnapshot(ctx, s.registry, saved)
+	if err := s.acoustIDVerifier.VerifyKeys(probe, pair.ApplicationKey, pair.UserKey); err != nil {
 		switch {
+		case errors.Is(err, acoustid.ErrCredentialsChanged):
+			return settings.ErrAcoustIDConfigurationChanged
 		case errors.Is(err, acoustid.ErrApplicationKeyRejected), errors.Is(err, acoustid.ErrUserKeyRequired), errors.Is(err, acoustid.ErrKeysRejected):
 			return ErrAcoustIDKeyRejected
 		case errors.Is(err, acoustid.ErrInvalidInput):

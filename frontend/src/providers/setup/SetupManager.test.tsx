@@ -1181,7 +1181,7 @@ describe("SetupManager", () => {
   it("adds a user key to a stored client and deletes each independently", async () => {
     let current = state({ ...installed, has_acoustid_application_key: true });
     const checked = vi.fn();
-    const personal = "synthetic-personal";
+    const personal = " synthetic-personal ";
     let status = 422;
     server.use(
       http.get("/api/setup", () => HttpResponse.json(current)),

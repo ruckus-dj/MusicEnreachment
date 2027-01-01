@@ -109,5 +109,15 @@ func (f *ProviderFactory) lookupAcoustIDSnapshot(ctx context.Context, snapshot s
 	if !snapshot.Ready() || snapshot.Revision != expectedRevision || f.acoustID == nil {
 		return acoustid.LookupResult{Available: false}, nil
 	}
+	ctx = guardAcoustIDSnapshot(ctx, f.registry, snapshot)
 	return f.acoustID.Lookup(ctx, snapshot.ApplicationKey, snapshot.UserKey, fingerprint, durationSeconds)
+}
+
+// Re-read even on an apparently unchanged revision. In particular, a legacy
+// client may have no pair proof yet when a user key is being verified.
+func guardAcoustIDSnapshot(ctx context.Context, registry *settings.Registry, snapshot settings.AcoustIDCredentials) context.Context {
+	return acoustid.WithCredentialCheck(ctx, func(ctx context.Context) (bool, error) {
+		current, err := registry.ReadAcoustIDCredentials(ctx)
+		return current == snapshot, err
+	})
 }

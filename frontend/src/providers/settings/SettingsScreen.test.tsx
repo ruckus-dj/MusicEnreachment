@@ -404,8 +404,8 @@ describe("SettingsScreen", () => {
     let acceptKey = false;
     const write = vi.fn(async ({ request }: { request: Request }) => {
       expect(await request.json()).toEqual({
-        application_key: "write-only-key",
-        user_key: "personal-key",
+        application_key: " write-only-key ",
+        user_key: " personal-key ",
       });
       return acceptKey
         ? new HttpResponse(null, { status: 204 })
@@ -439,17 +439,17 @@ describe("SettingsScreen", () => {
       name: "Сохранить ключи AcoustID",
     });
     const user = screen.getByLabelText("Личный ключ AcoustID");
-    fireEvent.change(key, { target: { value: "write-only-key" } });
+    fireEvent.change(key, { target: { value: " write-only-key " } });
     expect(save).toBeDisabled();
     fireEvent.keyDown(key, { key: "Enter" });
-    fireEvent.change(user, { target: { value: "personal-key" } });
+    fireEvent.change(user, { target: { value: " personal-key " } });
     fireEvent.click(save);
     await waitFor(() => {
       expect(write).toHaveBeenCalledTimes(1);
       expect(save).toBeEnabled();
     });
-    expect(key).toHaveValue("write-only-key");
-    expect(user).toHaveValue("personal-key");
+    expect(key).toHaveValue(" write-only-key ");
+    expect(user).toHaveValue(" personal-key ");
 
     acceptKey = true;
     const refresh = vi.fn(() => new HttpResponse(null, { status: 500 }));

@@ -121,6 +121,9 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 	started = time.Now()
 	lookupCtx, failureAttrs := acoustid.WithFailureDiagnostics(ctx)
 	result, err := service.factory.LookupAcoustIDUnderRevision(lookupCtx, input.Revision, input.Fingerprint, duration)
+	if errors.Is(err, acoustid.ErrCredentialsChanged) {
+		return fail("configuration_changed", "The AcoustID configuration changed before the request.", 0, nil)
+	}
 	if err != nil {
 		code, status, safe := acoustid.FailureDiagnostic(err)
 		attrs := failureAttrs()
