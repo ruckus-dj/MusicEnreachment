@@ -19,6 +19,15 @@
 
 ## Текущий статус
 
+- [План 20. Предметная модель, провайдеры и сопоставление](done/20-domain-and-matching.md)
+  — закрыт 01.01.2027 по [итогу независимой приёмки](../reports/20-acceptance.md#итог-независимой-приёмки)
+  после ревью `ec502b4e`. Сохранён путь опубликованного плана.
+  [Срез 01.01.2027 на `fba29adb`](../reports/20-acceptance.md#прогон-m24-на-fba29adb) — FAIL.
+  [Прогон на `d9b0e461`](../reports/20-acceptance.md#границы-прогона-на-d9b0e461)
+  — 701/701 CURRENT без сигнала AcoustID.
+  [Результаты 30 декабря](../reports/20-acceptance.md#итог-m24-на-edc6b02d) ·
+  [Повторная проверка](../reports/20-review-710d04d8.md) · [Журнал решений](to-decompose/domain-and-matching.md).
+
 - [Сократить полный локальный прогон тестов до 60 секунд](todo/test-runtime-budget.md)
   — открыта 30.12.2026. Цель общая для Go, frontend и tools.
 
@@ -34,10 +43,6 @@
 остаётся в [отдельной проработке](to-decompose/replaygain-r128.md).
 
 ## Завершено
-
-- [План 20. Предметная модель, провайдеры и сопоставление](done/20-domain-and-matching.md)
-  — принят 30.12.2026, версия `edc6b02d`. [Отчёт о приёмке](../reports/20-acceptance.md) ·
-  [Повторная проверка](../reports/20-review-710d04d8.md) · [Журнал решений](to-decompose/domain-and-matching.md).
 
 - [План 19. Входящие и поиск пропущенных изданий MusicBrainz](done/19-incoming-matching-recovery.md)
   — закрыт 30.12.2026 по решению владельца без повторной приёмки.
